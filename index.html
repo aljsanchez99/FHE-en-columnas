@@ -87,6 +87,11 @@ label.f select{font-family:var(--font-b)}
 label.f .u{font-family:var(--font-m);font-size:12px;color:var(--muted);padding:6px 8px 6px 2px;white-space:nowrap;align-self:center}
 label.f small{font-size:11.5px}
 label.f.given .box{background:var(--hl);border-color:transparent}
+label.f.bad .box{border-color:var(--pencil);box-shadow:0 0 0 2px var(--pencil-soft)}
+label.f small.err{color:var(--pencil)}
+label.f small.eq{color:var(--accent);font-family:var(--font-m)}
+table.t td input.bad{border-color:var(--pencil);box-shadow:0 0 0 2px var(--pencil-soft)}
+.mgr{flex-basis:100%;margin-top:4px}
 label.f.given input{color:var(--hl-ink)}
 label.chk{display:flex;gap:8px;align-items:flex-start;font-size:13px;cursor:pointer}
 label.chk input{margin-top:3px;accent-color:var(--accent)}
@@ -197,7 +202,27 @@ table.t td select{border:1px solid var(--line);border-radius:4px;background:var(
    NÚCLEO DE CÁLCULO  (todo en kN, m; secciones en mm; Kc en mm³)
    ===================================================================== */
 const ok = x => typeof x === "number" && isFinite(x);
-const P = v => { if (typeof v === "number") return v; if (v == null) return NaN; const s = String(v).trim().replace(/\s+/g, "").replace(",", "."); if (s === "") return NaN; const x = Number(s); return isFinite(x) ? x : NaN; };
+function evalExpr(src) {
+  // + − × ÷ ^ ( ) con coma o punto decimal; sin eval
+  const s = String(src).replace(/\s+/g, "").replace(/,/g, ".").replace(/[×x·]/g, "*").replace(/÷/g, "/").replace(/−/g, "-");
+  if (!/^[0-9.+\-*/^()eE]+$/.test(s)) return NaN;
+  let i = 0;
+  const peek = () => s[i];
+  function num() { const m = /^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i.exec(s.slice(i)); if (!m) throw 0; i += m[0].length; return parseFloat(m[0]); }
+  function prim() { if (peek() === "(") { i++; const v = add(); if (peek() !== ")") throw 0; i++; return v; } if (peek() === "-") { i++; return -prim(); } if (peek() === "+") { i++; return prim(); } return num(); }
+  function pow() { const b = prim(); if (peek() === "^") { i++; return Math.pow(b, pow()); } return b; }
+  function mul() { let v = pow(); while (peek() === "*" || peek() === "/") { const o = s[i++]; const r = pow(); v = o === "*" ? v * r : v / r; } return v; }
+  function add() { let v = mul(); while (peek() === "+" || peek() === "-") { const o = s[i++]; const r = mul(); v = o === "+" ? v + r : v - r; } return v; }
+  try { const v = add(); return i === s.length && isFinite(v) ? v : NaN; } catch (e) { return NaN; }
+}
+const isExpr = v => typeof v === "string" && /[0-9][\s]*[+*/^×÷x·(]|[0-9)]\s*[-−]\s*[0-9(]/.test(v.trim());
+const P = v => {
+  if (typeof v === "number") return v; if (v == null) return NaN;
+  const t = String(v).trim(); if (t === "") return NaN;
+  const s = t.replace(/\s+/g, "").replace(",", ".");
+  if (/^[-+]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s)) return Number(s);
+  return evalExpr(t);
+};
 const PD = (v, d) => { const x = P(v); return ok(x) ? x : d; };
 const list = s => String(s ?? "").trim().split(/\s*;\s*|\s+|,\s+|\//).filter(Boolean).map(P).filter(ok);
 const names = s => String(s ?? "").split(/[,;\s]+/).map(t => t.trim()).filter(Boolean);
@@ -402,8 +427,10 @@ function weights(S, R) {
     const qsup = sum((S.loads || []).map(it => P(roof ? it.r : it.t)));
     const slabW = sl.q * A, supW = qsup * A;
     const colW = S.wCols ? gc * colArea * (R.h[L - 1] / 2 + (L < N ? R.h[L] / 2 : 0)) : 0;
-    const facW = PD(S.facade, 0) * per * (roof ? PD(S.facRoof, 0.5) : 1);
-    const parW = roof ? PD(S.parapet, 0) * per : 0;
+    const facW = S.facU === "m2"
+      ? PD(S.facade, 0) * per * (R.h[L - 1] / 2 + (L < N ? R.h[L] / 2 : 0))
+      : PD(S.facade, 0) * per * (roof ? PD(S.facRoof, 0.5) : 1);
+    const parW = roof ? (S.parU === "m2" ? PD(S.parapet, 0) * PD(S.parH, 0) : PD(S.parapet, 0)) * per : 0;
     const pentW = roof ? PD(S.pent.W, 0) : 0;
     const exW = PD(S.Wex && S.Wex[L], 0);
     const liveW = PD(S.liveFrac, 0) / 100 * (roof ? PD(S.Lr, 0) : PD(S.L, 0)) * A;
@@ -463,7 +490,9 @@ function seismic(S, R) {
   const CuTa = Cu * Ta;
   R.Ks = storyK(S, R);
   let T = Ta, iters = [];
+  const T01 = 0.1 * R.N, T01ok = R.N <= 12 && R.h.every(h => h <= 3 + 1e-9) && PD(S.sys, 0) <= 1;
   if (S.Tmode === "CuTa") T = CuTa;
+  else if (S.Tmode === "N") T = T01;
   else if (S.Tmode === "man") T = PD(S.Tman, Ta);
   let run = fheRun(S, R, T, H);
   if (S.Tmode === "ray" && R.Ks.every(k => ok(k) && k > 0)) {
@@ -477,7 +506,8 @@ function seismic(S, R) {
     }
     run = fheRun(S, R, T, H);
   }
-  return { H, sys, hn, Ta, Cu, CuTa, T, iters, ...run };
+  const Keq = 1 / sum(R.Ks.map(k => 1 / k)), Tsdof = 2 * Math.PI * Math.sqrt(R.W.Wt / (Keq * G_ACC));
+  return { H, sys, hn, Ta, Cu, CuTa, T, T01, T01ok, Keq, Tsdof, iters, ...run };
 }
 
 /* ---------- excentricidades, traslación y torsión ---------- */
@@ -623,7 +653,7 @@ function pmSection(o) {
   const db = BARS[o.bar] ? BARS[o.bar][0] : 19.1, Ab = ok(o.AbOv) ? o.AbOv : (BARS[o.bar] ? BARS[o.bar][1] : 284);
   const dst = BARS[o.dst] ? BARS[o.dst][0] : 9.5;
   const dp = o.cover + dst + db / 2;
-  const nb = Math.max(2, Math.round(o.nb)), nh = Math.max(2, Math.round(o.nh));
+  const nb = Math.min(40, Math.max(2, Math.round(ok(o.nb) ? o.nb : 2))), nh = Math.min(40, Math.max(2, Math.round(ok(o.nh) ? o.nh : 2)));
   const layers = [];
   const nL = nh; // capas a lo largo de h
   for (let k = 0; k < nL; k++) {
@@ -705,9 +735,10 @@ function designPoints(S, R) {
   const C = dcfg(S), ic = S.ic, N = R.N;
   const sel = R.T.items.find(o => String(o.c.n) === String(ic.col)) || R.T.items[0];
   if (!sel) return { sel: null, rows: [], Rr: C.R, C };
+  const BD = beamDesign(S, R), GR = colGravity(S, R, BD);
   const rows = [];
-  for (let n = 1; n <= N; n++) { const F = colForces(S, R, sel, n, C); rows.push({ ...F, Vu: F.VE / C.R, combos: combos(F, C) }); }
-  return { sel, cm: R.M.byKey[sel.c.key], Rr: C.R, rows, C };
+  for (let n = 1; n <= N; n++) { const F = colForces(S, R, sel, n, C, GR); const cb = combos(F, C); rows.push({ ...F, Vu: Math.max(...cb.map(x => x.Vu)), combos: cb }); }
+  return { sel, cm: R.M.byKey[sel.c.key], Rr: C.R, rows, C, GR };
 }
 
 /* ---------- cálculo completo ---------- */
@@ -749,22 +780,106 @@ function dcfg(S) {
 }
 const rd = (x, s = 10) => Math.floor(x / s + 1e-9) * s;   // redondear hacia abajo (separaciones)
 const ru = (x, s = 10) => Math.ceil(x / s - 1e-9) * s;    // redondear hacia arriba (longitudes)
+const TAN60 = Math.tan(Math.PI / 3);
 
-/* ---------- vigas: cargas de gravedad sobre la viga ---------- */
-function beamGrav(S, R, b, L) {
+/* ---------- cargas de la losa sobre una viga ---------- */
+// Reparto de cada panel a sus cuatro bordes con distancias ponderadas: borde continuo pesa tan60°, discontinuo 1
+// (60° desde el borde continuo cuando se encuentra con uno discontinuo, 45° entre bordes iguales).
+function panelEdges(G, i, j) {
+  return { bot: G.pan(i, j - 1), top: G.pan(i, j + 1), left: G.pan(i - 1, j), right: G.pan(i + 1, j) };
+}
+function beamProfile(S, R, b, L) {
   const G = R.G, N = R.N, roof = L === N, gc = P(S.gc);
   const qD = R.W.sl.q + sum((S.loads || []).map(it => P(roof ? it.r : it.t)));
   const qL = PD(roof ? S.Lr : S.L, 0);
-  const pans = [];
-  if (b.dir === "X") { for (const jj of [b.j - 1, b.j]) if (G.pan(b.i, jj)) pans.push(G.AY.c[jj + 1] - G.AY.c[jj]); }
-  else { for (const ii of [b.i - 1, b.i]) if (G.pan(ii, b.j)) pans.push(G.AX.c[ii + 1] - G.AX.c[ii]); }
-  const a = b.L; let weq = 0;
-  for (const c of pans) weq += S.trib === "ancho" ? c / 2 : (a <= c ? a / 3 : c / 6 * (3 - (c / a) ** 2));
+  const rule = S.trib || "60";
+  const v = c => rule === "60" ? (c ? TAN60 : 1) : 1;
+  const sides = [];
+  // cada lado: {c (fondo del panel), vb, vl, vr, vo}
+  if (b.dir === "X") {
+    for (const [jj, edgeIsTop] of [[b.j - 1, true], [b.j, false]]) if (G.pan(b.i, jj)) {
+      const e = panelEdges(G, b.i, jj), c = G.AY.c[jj + 1] - G.AY.c[jj];
+      const be = edgeIsTop ? e.top : e.bot, oe = edgeIsTop ? e.bot : e.top;
+      sides.push({ c, vb: v(be), vl: v(e.left), vr: v(e.right), vo: v(oe) });
+    }
+  } else {
+    for (const [ii, edgeIsRight] of [[b.i - 1, true], [b.i, false]]) if (G.pan(ii, b.j)) {
+      const e = panelEdges(G, ii, b.j), c = G.AX.c[ii + 1] - G.AX.c[ii];
+      const be = edgeIsRight ? e.right : e.left, oe = edgeIsRight ? e.left : e.right;
+      sides.push({ c, vb: v(be), vl: v(e.bot), vr: v(e.top), vo: v(oe) });
+    }
+  }
+  const Lb = b.L, n = 120, dx = Lb / n;
+  const depth = (s, sd) => {
+    if (rule === "ancho") return sd.c / 2;
+    return Math.max(0, Math.min(sd.vb * s / sd.vl, sd.vb * (Lb - s) / sd.vr, sd.vb * sd.c / (sd.vb + sd.vo)));
+  };
   const bw = P(S.beam.bw) / 1000, hb = P(S.beam.h) / 1000;
   const self = gc * bw * Math.max(0, S.beamDisc ? hb - PD(S.slab.h, 0) : hb);
-  const edge = pans.length === 1;
-  const line = edge ? (roof ? PD(S.parapet, 0) : PD(S.facade, 0)) : 0;
-  return { qD, qL, weq, self, line, wD: qD * weq + self + line, wL: qL * weq, pans };
+  const edge = sides.length === 1;
+  let line = 0;
+  if (edge) {
+    if (roof) line = S.parU === "m2" ? PD(S.parapet, 0) * PD(S.parH, 0) : PD(S.parapet, 0);
+    else line = S.facU === "m2" ? PD(S.facade, 0) * R.h[L] : PD(S.facade, 0);
+  }
+  const xs = [], wD = [], wL = [];
+  let area = 0;
+  for (let k = 0; k < n; k++) {
+    const s = (k + 0.5) * dx; let dsum = 0;
+    for (const sd of sides) dsum += depth(s, sd);
+    area += dsum * dx;
+    xs.push(s); wD.push(qD * dsum + self + line); wL.push(qL * dsum);
+  }
+  const PDt = sum(wD) * dx, PLt = sum(wL) * dx;
+  return { qD, qL, self, line, sides, area, xs, wD, wL, dx, n, Lb, wDeq: PDt / Lb, wLeq: PLt / Lb, PD: PDt, PL: PLt };
+}
+
+/* ---------- viga continua con extremos exteriores empotrados (método de rigidez) ---------- */
+function contBeam(spans, key) {
+  // spans: [{L, k, xs, w(array), dx}] → por tramo: {Ml, Mr (negativos, magnitud), Mp (positivo máx), xp, Vl, Vr}
+  const ns = spans.length;
+  const F = spans.map(sp => {
+    const w = sp[key], L = sp.L; let Fa = 0, Fb = 0, R0 = 0, P0 = 0;
+    for (let i = 0; i < w.length; i++) { const x = sp.xs[i], q = w[i] * sp.dx; Fa += q * x * (L - x) ** 2 / (L * L); Fb += q * x * x * (L - x) / (L * L); R0 += q * (L - x) / L; P0 += q; }
+    return { Fa, Fb, R0, P0 };
+  });
+  // incógnitas: giros en apoyos interiores 1..ns-1
+  const m = ns - 1, A = [], bb = [];
+  for (let j = 1; j <= m; j++) {
+    const row = new Array(m).fill(0);
+    const kl = spans[j - 1].k, kr = spans[j].k;
+    row[j - 1] = 4 * (kl + kr);
+    if (j - 2 >= 0) row[j - 2] = 2 * kl;
+    if (j < m) row[j] = 2 * kr;
+    A.push(row); bb.push(-(F[j - 1].Fb - F[j].Fa));
+  }
+  const th = new Array(ns + 1).fill(0);
+  if (m > 0) { const sol = gauss(A, bb); for (let j = 1; j <= m; j++) th[j] = sol[j - 1]; }
+  return spans.map((sp, k) => {
+    const L = sp.L, kk = sp.k, f = F[k];
+    const Mab = -f.Fa + kk * (4 * th[k] + 2 * th[k + 1]);
+    const Mba = f.Fb + kk * (2 * th[k] + 4 * th[k + 1]);
+    const RA = f.R0 - (Mab + Mba) / L, RB = f.P0 - RA;
+    let best = -Infinity, xb = 0;
+    const w = sp[key];
+    for (let s = 1; s <= 99; s++) {
+      const X = s * L / 100; let Mx = Mab + RA * X;
+      for (let i = 0; i < w.length; i++) if (sp.xs[i] < X) Mx -= w[i] * sp.dx * (X - sp.xs[i]);
+      if (Mx > best) { best = Mx; xb = X; }
+    }
+    return { Ml: -Mab, Mr: Mba, Mp: Math.max(0, best), xp: xb, Vl: RA, Vr: RB };
+  });
+}
+function gauss(A, b) {
+  const n = b.length, M = A.map((r, i) => [...r, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = c + 1; r < n; r++) { const f = M[r][c] / M[c][c]; for (let q = c; q <= n; q++) M[r][q] -= f * M[c][q]; }
+  }
+  const x = new Array(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) { let s = M[r][n]; for (let q = r + 1; q < n; q++) s -= M[r][q] * x[q]; x[r] = s / M[r][r]; }
+  return x;
 }
 
 /* ---------- flexión de sección rectangular ---------- */
@@ -774,26 +889,15 @@ function asReq(Mu, b, d, fc, fy) {     // Mu kN·m → As mm²
   if (disc < 0) return Infinity;
   return k / fy * (d - Math.sqrt(disc));
 }
-function mnRect(As, b, d, fc, fy) { const a = As * fy / (0.85 * fc * b); return { a, Mn: As * fy * (d - a / 2) / 1e6, et: 0.003 * (d - a / 0.85) / (a / 0.85) }; }
+function mnRect(As, b, d, fc, fy) { const a = As * fy / (0.85 * fc * b), c = a / beta1(fc); return { a, c, Mn: As * fy * (d - a / 2) / 1e6, et: 0.003 * (d - c) / c }; }
 function pickBars(As, bar, nmin = 2) { const Ab = BARS[bar][1]; const n = Math.max(nmin, Math.ceil(As / Ab - 1e-9)); return { n, As: n * Ab, txt: `${n} ${bar}` }; }
 
-/* ---------- vigas: fuerzas de diseño, cuantía y estribos ---------- */
-function beamDesign(S, R) {
-  const C = dcfg(S), M = R.M, N = R.N, D = S.dir;
-  const bw = P(S.beam.bw), hb = P(S.beam.h), fc = C.fc, fy = C.fy;
-  const bar = BARS[S.bBar] ? S.bBar : "#5", db = BARS[bar][0], Ab = BARS[bar][1];
-  const dst = BARS[C.dst][0], Ast1 = BARS[C.dst][1];
-  const d = hb - C.cov - dst - db / 2;
-  const b1 = beta1(fc);
-  const Asmin = Math.max(0.25 * Math.sqrt(fc) / fy, 1.4 / fy) * bw * d;
-  const rhoT = 0.85 * b1 * fc / fy * 0.003 / 0.008;          // εt = 0.005
-  const rhoMax = C.dc === "DMI" ? 0.85 * b1 * fc / fy * 0.003 / 0.007 : Math.min(0.025, 0.85 * b1 * fc / fy * 0.003 / 0.007);
-  const rFace = C.dc === "DES" ? 1 / 2 : C.dc === "DMO" ? 1 / 3 : 0;
-  const rAny = C.dc === "DES" ? 1 / 4 : C.dc === "DMO" ? 1 / 5 : 0;
-  const frames = M.frames.map(fr => {
+/* ---------- análisis por gravedad de todos los pórticos de la dirección activa ---------- */
+function gravityFrames(S, R) {
+  const M = R.M, N = R.N, D = S.dir, meth = S.bmMeth || "fem";
+  return M.frames.map(fr => {
     const levels = fr.lev.map((lv, li) => {
       const L = li + 1;
-      // tramos contiguos del pórtico
       const spans = lv.bl.map(x => x);
       const runs = []; let cur = [];
       spans.forEach((x, k) => { if (k && x.ka !== spans[k - 1].kb) { runs.push(cur); cur = []; } cur.push(x); });
@@ -801,95 +905,161 @@ function beamDesign(S, R) {
       const out = [];
       for (const run of runs) {
         const n = run.length;
-        const Lns = run.map(x => { const ca = R.G.at[x.ka], cb = R.G.at[x.kb]; const dimA = D === "X" ? ca.ty.bx : ca.ty.by, dimB = D === "X" ? cb.ty.bx : cb.ty.by; return x.b.L - (dimA + dimB) / 2000; });
-        run.forEach((x, k) => {
-          const g = beamGrav(S, R, x.b, L), Ln = Lns[k];
-          let cL, cR, cP, vL = 0.5, vR = 0.5, LnL = Ln, LnR = Ln, note = "";
-          if (n === 1) { cL = 1 / 16; cR = 1 / 16; cP = 1 / 8; note = "un vano: +wLn²/8"; }
-          else if (k === 0) { cL = 1 / 16; cP = 1 / 14; cR = n === 2 ? 1 / 9 : 1 / 10; vR = 1.15 / 2; LnR = (Ln + Lns[1]) / 2; }
-          else if (k === n - 1) { cR = 1 / 16; cP = 1 / 14; cL = n === 2 ? 1 / 9 : 1 / 10; vL = 1.15 / 2; LnL = (Ln + Lns[k - 1]) / 2; }
-          else { cL = 1 / 11; cR = 1 / 11; cP = 1 / 16; LnL = (Ln + Lns[k - 1]) / 2; LnR = (Ln + Lns[k + 1]) / 2; if (k === 1) cL = 1 / 11; }
-          const wu1 = 1.2 * g.wD + 1.6 * g.wL, wu2 = 1.2 * g.wD + C.fL * g.wL, w09 = 0.9 * g.wD;
-          const ME = [x.Ma / C.R, x.Mb / C.R], VE = x.Vb / C.R;
-          const ends = [[cL, LnL, vL], [cR, LnR, vR]].map(([cn, Lq, cv], e) => {
-            const Mg1 = cn * wu1 * Lq * Lq, Mg2 = cn * wu2 * Lq * Lq, Mg09 = cn * w09 * Lq * Lq;
-            return { cn, Lq, Mg1, Mg2, Mg09, ME: ME[e], Mneg: Math.max(Mg1, Mg2 + ME[e]), Mpos: Math.max(0, ME[e] - Mg09), Vu: Math.max(cv * wu1 * Ln, cv * wu2 * Ln + VE), cv };
+        const Lns = run.map(x => { const ca = R.G.at[x.ka], cb = R.G.at[x.kb]; const dA = D === "X" ? ca.ty.bx : ca.ty.by, dB = D === "X" ? cb.ty.bx : cb.ty.by; return x.b.L - (dA + dB) / 2000; });
+        const prof = run.map(x => beamProfile(S, R, x.b, L));
+        let res;
+        if (meth === "fem") {
+          const sp = run.map((x, k) => ({ L: x.b.L, k: R.BK[x.b.key].K, xs: prof[k].xs, dx: prof[k].dx, wD: prof[k].wD, wL: prof[k].wL }));
+          const rD = contBeam(sp, "wD"), rL = contBeam(sp, "wL");
+          res = run.map((x, k) => ({ D: rD[k], L: rL[k], note: "", coef: null }));
+        } else {
+          res = run.map((x, k) => {
+            const Ln = Lns[k];
+            let cL, cR, cP, vL = 0.5, vR = 0.5, LnL = Ln, LnR = Ln, note = "";
+            if (n === 1) { cL = 1 / 16; cR = 1 / 16; cP = 1 / 8; note = "un vano: +wLn²/8"; }
+            else if (k === 0) { cL = 1 / 16; cP = 1 / 14; cR = n === 2 ? 1 / 9 : 1 / 10; vR = 1.15 / 2; LnR = (Ln + Lns[1]) / 2; }
+            else if (k === n - 1) { cR = 1 / 16; cP = 1 / 14; cL = n === 2 ? 1 / 9 : 1 / 10; vL = 1.15 / 2; LnL = (Ln + Lns[k - 1]) / 2; }
+            else { cL = 1 / 11; cR = 1 / 11; cP = 1 / 16; LnL = (Ln + Lns[k - 1]) / 2; LnR = (Ln + Lns[k + 1]) / 2; }
+            const mk = w => ({ Ml: cL * w * LnL * LnL, Mr: cR * w * LnR * LnR, Mp: cP * w * Ln * Ln, xp: Ln / 2, Vl: vL * w * Ln, Vr: vR * w * Ln });
+            return { D: mk(prof[k].wDeq), L: mk(prof[k].wLeq), note, coef: { cL, cR, cP, vL, vR } };
           });
-          const Mmid = cP * wu1 * Ln * Ln;
-          // refuerzo
-          const des = (req, Asd) => ({ req, Asd, ...pickBars(ok(Asd) ? Asd : 0, bar) });
-          const top = ends.map(e => { const r = asReq(e.Mneg, bw, d, fc, fy); return des(r, Math.max(r, Asmin)); });
-          const maxFace = Math.max(...top.map(t => t.As));
-          const bot = ends.map((e, i) => { const r = asReq(e.Mpos, bw, d, fc, fy); return des(r, Math.max(r, Asmin, rFace * top[i].As, rAny * maxFace)); });
-          const midReq = asReq(Mmid, bw, d, fc, fy);
-          const mid = des(midReq, Math.max(midReq, Asmin, rAny * maxFace));
-          const topCont = pickBars(Math.max(Asmin, rAny * maxFace), bar);
-          const secs = [
-            { s: "Izq. −", Mu: ends[0].Mneg, ...top[0] }, { s: "Izq. +", Mu: ends[0].Mpos, ...bot[0] },
-            { s: "Centro +", Mu: Mmid, ...mid },
-            { s: "Der. −", Mu: ends[1].Mneg, ...top[1] }, { s: "Der. +", Mu: ends[1].Mpos, ...bot[1] }
-          ].map(s => { const m = mnRect(s.As, bw, d, fc, fy); const rho = s.As / (bw * d); const fit = (bw - 2 * C.cov - 2 * dst - s.n * db) / (s.n - 1); return { ...s, rho, rhoReq: s.req / (bw * d), phiMn: 0.9 * m.Mn, et: m.et, fit, oneLayer: fit >= Math.max(25, db), okRho: rho <= rhoMax + 1e-9, okM: 0.9 * m.Mn >= s.Mu - 1e-6 }; });
-          // cortante y estribos
-          const Mn = (As) => mnRect(As, bw, d, fc, fy).Mn, Mpr = (As) => mnRect(As, bw, d, fc, 1.25 * fy).Mn;
-          const Vg = wu2 * Ln / 2;
-          const VuA = Math.max(ends[0].Vu, ends[1].Vu);
-          let Ve, VeTxt, Vc = 0.17 * Math.sqrt(fc) * bw * d / 1000, VcTxt = "0.17√f′c·bw·d";
-          if (C.dc === "DES") {
-            const Mp = Math.max(Mpr(top[0].As) + Mpr(bot[1].As), Mpr(bot[0].As) + Mpr(top[1].As)) / Ln;
-            Ve = Math.max(Mp + Vg, VuA); VeTxt = `(Mpr1+Mpr2)/Ln + wuLn/2 = ${f1(Mp)} + ${f1(Vg)}`;
-            if (Mp >= 0.5 * Ve) { Vc = 0; VcTxt = "Vc = 0 (C.21.5.4.2)"; }
-          } else if (C.dc === "DMO") {
-            const Mnp = Math.max(Mn(top[0].As) + Mn(bot[1].As), Mn(bot[0].As) + Mn(top[1].As)) / Ln;
-            const a = Mnp + Vg, bb = Vg + 2 * Math.abs(VE);
-            Ve = Math.max(Math.min(a, bb), VuA); VeTxt = `mín[(Mn1+Mn2)/Ln + wuLn/2 = ${f1(a)} ; con 2E = ${f1(bb)}]`;
-          } else { Ve = VuA; VeTxt = "Vu del análisis"; }
-          const Av = 2 * Ast1, fyt = fy;
-          const Vs = Math.max(0, Ve / 0.75 - Vc), VsMax = 0.66 * Math.sqrt(fc) * bw * d / 1000;
-          const sReq = Vs > 0 ? Av * fyt * d / (Vs * 1000) : Infinity;
-          const sMin = Av * fyt / (Math.max(0.062 * Math.sqrt(fc), 0.35) * bw);
-          const VsOut = Math.max(0, VuA / 0.75 - 0.17 * Math.sqrt(fc) * bw * d / 1000);
-          const sOutReq = VsOut > 0 ? Av * fyt * d / (VsOut * 1000) : Infinity;
-          const half = VsOut > 0.33 * Math.sqrt(fc) * bw * d / 1000 ? 4 : 2;
-          const z = 2 * hb, LnMm = Ln * 1000;
-          let so, sc, nz, nc, rules;
-          if (C.dc === "DMI") {
-            so = rd(Math.min(d / half, 600, sReq, sMin)); sc = so; nz = 0; nc = Math.ceil(LnMm / sc) + 1;
-            rules = [["d/2", d / half], ["600 mm", 600], ["cortante", sReq], ["Av mín", sMin]];
-          } else {
-            rules = [["d/4", d / 4], ["8 db", 8 * db], ["24 dest", 24 * dst], ["300 mm", 300], ["cortante", sReq]];
-            so = rd(Math.min(...rules.map(r => r[1])));
-            sc = rd(Math.min(d / 2, sOutReq, sMin));
-            nz = 1 + Math.floor((z - 50) / so);
-            nc = Math.max(0, Math.ceil((LnMm - 2 * z) / sc) - 1);
-          }
-          const total = C.dc === "DMI" ? nc : 2 * nz + nc;
-          out.push({ x, L, g, Ln, wu1, wu2, w09, ends, Mmid, cP, note, secs, topCont, Ve, VeTxt, Vc, VcTxt, Vs, VsMax, sReq, so, sc, nz, nc, total, rules, Av, z, VE, okV: Vs <= VsMax });
-        });
+        }
+        run.forEach((x, k) => out.push({ x, L, Ln: Lns[k], prof: prof[k], ...res[k] }));
       }
       return { L, spans: out };
     });
     return { line: fr.line, levels };
   });
-  return { C, bar, db, d, Asmin, rhoT, rhoMax, rFace, rAny, frames, bw, hb };
+}
+
+/* ---------- vigas: fuerzas de diseño, cuantía y estribos ---------- */
+function beamDesign(S, R) {
+  const C = dcfg(S), N = R.N;
+  const bw = P(S.beam.bw), hb = P(S.beam.h), fc = C.fc, fy = C.fy;
+  const bar = BARS[S.bBar] ? S.bBar : "#5", db = BARS[bar][0];
+  const dst = BARS[C.dst][0], Ast1 = BARS[C.dst][1];
+  const d = hb - C.cov - dst - db / 2;
+  const b1 = beta1(fc);
+  const Asmin = Math.max(0.25 * Math.sqrt(fc) / fy, 1.4 / fy) * bw * d;
+  const rhoT = 0.85 * b1 * fc / fy * 0.003 / 0.008;
+  const rhoMax = C.dc === "DMI" ? 0.85 * b1 * fc / fy * 0.003 / 0.007 : Math.min(0.025, 0.85 * b1 * fc / fy * 0.003 / 0.007);
+  const rFace = C.dc === "DES" ? 1 / 2 : C.dc === "DMO" ? 1 / 3 : 0;
+  const rAny = C.dc === "DES" ? 1 / 4 : C.dc === "DMO" ? 1 / 5 : 0;
+  const GF = gravityFrames(S, R);
+  const frames = GF.map(fr => ({
+    line: fr.line,
+    levels: fr.levels.map(lv => ({
+      L: lv.L,
+      spans: lv.spans.map(g => {
+        const x = g.x, Ln = g.Ln;
+        const ME = [x.Ma / C.R, x.Mb / C.R], VE = x.Vb / C.R;
+        const ends = [0, 1].map(e => {
+          const MD = e ? g.D.Mr : g.D.Ml, ML = e ? g.L.Mr : g.L.Ml, VD = e ? g.D.Vr : g.D.Vl, VL = e ? g.L.Vr : g.L.Vl;
+          const c14 = 1.4 * MD, c12 = 1.2 * MD + 1.6 * ML, cE = 1.2 * MD + C.fL * ML + ME[e];
+          return { MD, ML, ME: ME[e], VD, VL, Mneg: Math.max(c14, c12, cE), Mpos: Math.max(0, ME[e] - 0.9 * MD), Vu: Math.max(1.4 * VD, 1.2 * VD + 1.6 * VL, 1.2 * VD + C.fL * VL + Math.abs(VE)), Vg: 1.2 * VD + C.fL * VL, combos: { c14, c12, cE } };
+        });
+        const Mmid = Math.max(1.4 * g.D.Mp, 1.2 * g.D.Mp + 1.6 * g.L.Mp);
+        const des = (req, Asd) => ({ req, Asd, ...pickBars(ok(Asd) ? Asd : 0, bar) });
+        const top = ends.map(e => { const r = asReq(e.Mneg, bw, d, fc, fy); return des(r, Math.max(r, Asmin)); });
+        const maxFace = Math.max(...top.map(t => t.As));
+        const bot = ends.map((e, i) => { const r = asReq(e.Mpos, bw, d, fc, fy); return des(r, Math.max(r, Asmin, rFace * top[i].As, rAny * maxFace)); });
+        const midReq = asReq(Mmid, bw, d, fc, fy);
+        const mid = des(midReq, Math.max(midReq, Asmin, rAny * maxFace));
+        const secs = [
+          { s: "Izq. −", Mu: ends[0].Mneg, ...top[0] }, { s: "Izq. +", Mu: ends[0].Mpos, ...bot[0] },
+          { s: "Centro +", Mu: Mmid, ...mid },
+          { s: "Der. −", Mu: ends[1].Mneg, ...top[1] }, { s: "Der. +", Mu: ends[1].Mpos, ...bot[1] }
+        ].map(s => { const m = mnRect(s.As, bw, d, fc, fy); const rho = s.As / (bw * d); const fit = (bw - 2 * C.cov - 2 * dst - s.n * db) / (s.n - 1); return { ...s, rho, rhoReq: s.req / (bw * d), phiMn: 0.9 * m.Mn, Mn: m.Mn, Mpr: mnRect(s.As, bw, d, fc, 1.25 * fy).Mn, et: m.et, fit, oneLayer: fit >= Math.max(25, db), okRho: rho <= rhoMax + 1e-9, okM: 0.9 * m.Mn >= s.Mu - 1e-6 }; });
+        // cortante y estribos
+        const VuA = Math.max(ends[0].Vu, ends[1].Vu), Vg = Math.max(ends[0].Vg, ends[1].Vg);
+        let Ve, VeTxt, Vsw = 0, Vc = 0.17 * Math.sqrt(fc) * bw * d / 1000, VcTxt = "0.17√f′c·bw·d";
+        if (C.dc === "DES") {
+          Vsw = Math.max(secs[0].Mpr + secs[4].Mpr, secs[1].Mpr + secs[3].Mpr) / Ln;
+          Ve = Math.max(Vsw + Vg, VuA); VeTxt = `(Mpr⁻ + Mpr⁺)/Ln + Vgrav = ${f1(Vsw)} + ${f1(Vg)}`;
+          if (Vsw >= 0.5 * Ve) { Vc = 0; VcTxt = "Vc = 0 (C.21.5.4.2)"; }
+        } else if (C.dc === "DMO") {
+          Vsw = Math.max(secs[0].Mn + secs[4].Mn, secs[1].Mn + secs[3].Mn) / Ln;
+          const a = Vsw + Vg, bb = Vg + 2 * Math.abs(VE);
+          Ve = Math.max(Math.min(a, bb), VuA); VeTxt = `mín[(Mn1+Mn2)/Ln + Vgrav = ${f1(a)} ; con 2E = ${f1(bb)}]`;
+        } else { Ve = VuA; VeTxt = "Vu del análisis"; }
+        const Av = 2 * Ast1;
+        const Vs = Math.max(0, Ve / 0.75 - Vc), VsMax = 0.66 * Math.sqrt(fc) * bw * d / 1000;
+        const sReq = Vs > 0 ? Av * fy * d / (Vs * 1000) : Infinity;
+        const sMin = Av * fy / (Math.max(0.062 * Math.sqrt(fc), 0.35) * bw);
+        const VsOut = Math.max(0, VuA / 0.75 - 0.17 * Math.sqrt(fc) * bw * d / 1000);
+        const sOutReq = VsOut > 0 ? Av * fy * d / (VsOut * 1000) : Infinity;
+        const half = VsOut > 0.33 * Math.sqrt(fc) * bw * d / 1000 ? 4 : 2;
+        const z = 2 * hb, LnMm = Ln * 1000;
+        let so, sc, nz, nc, rules;
+        if (C.dc === "DMI") {
+          rules = [["d/2", d / half], ["600 mm", 600], ["cortante", sReq], ["Av mín", sMin]];
+          so = rd(Math.min(...rules.map(r => r[1]))); sc = so; nz = 0; nc = Math.ceil(LnMm / sc) + 1;
+        } else {
+          rules = [["d/4", d / 4], ["8 db", 8 * db], ["24 dest", 24 * dst], ["300 mm", 300], ["cortante", sReq]];
+          so = rd(Math.min(...rules.map(r => r[1])));
+          sc = rd(Math.min(d / 2, sOutReq, sMin));
+          nz = 1 + Math.floor((z - 50) / so);
+          nc = Math.max(0, Math.ceil((LnMm - 2 * z) / sc) - 1);
+        }
+        const total = C.dc === "DMI" ? nc : 2 * nz + nc;
+        return { x, L: lv.L, g, Ln, ends, Mmid, secs, Ve, VeTxt, Vsw, Vg, Vc, VcTxt, Vs, VsMax, sReq, so, sc, nz, nc, total, rules, Av, z, VE, okV: Vs <= VsMax, note: g.note };
+      })
+    }))
+  }));
+  return { C, bar, db, d, Asmin, rhoT, rhoMax, rFace, rAny, frames, bw, hb, meth: S.bmMeth || "fem" };
+}
+
+/* ---------- momentos de gravedad en columnas (desbalance en los nudos) ---------- */
+function colGravity(S, R, BD) {
+  // devuelve por clave de columna y piso: {MDt, MDb, MLt, MLb, VD, VL}
+  const N = R.N, out = {};
+  const joint = {};   // joint[key][L] = {D, L}
+  for (const fr of BD.frames) for (const lv of fr.levels) for (const sp of lv.spans) {
+    const g = sp.g;
+    const ja = (joint[sp.x.ka] = joint[sp.x.ka] || {}), jb = (joint[sp.x.kb] = joint[sp.x.kb] || {});
+    ja[lv.L] = ja[lv.L] || { D: 0, L: 0 }; jb[lv.L] = jb[lv.L] || { D: 0, L: 0 };
+    // la viga a la derecha del nudo a: momento −Ml (antihorario sobre el nudo); a la izquierda del nudo b: +Mr
+    ja[lv.L].D -= g.D.Ml; ja[lv.L].L -= g.L.Ml;
+    jb[lv.L].D += g.D.Mr; jb[lv.L].L += g.L.Mr;
+  }
+  for (const o of R.T.items) {
+    const key = o.c.key, J = joint[key] || {};
+    out[key] = [];
+    for (let n = 1; n <= N; n++) {
+      const top = J[n] || { D: 0, L: 0 }, sh = n < N ? 0.5 : 1;
+      const MDt = Math.abs(top.D) * sh, MLt = Math.abs(top.L) * sh;
+      let MDb, MLb;
+      if (n === 1) { MDb = 0.5 * MDt; MLb = 0.5 * MLt; }
+      else { const bot = J[n - 1] || { D: 0, L: 0 }; MDb = Math.abs(bot.D) * 0.5; MLb = Math.abs(bot.L) * 0.5; }
+      const h = R.h[n - 1];
+      out[key].push({ MDt, MDb, MLt, MLb, VD: (MDt + MDb) / h, VL: (MLt + MLb) / h });
+    }
+  }
+  return out;
 }
 
 /* ---------- columnas: fuerzas, cuantía requerida, estribos, esbeltez ---------- */
-function colForces(S, R, o, n, C) {
+function colForces(S, R, o, n, C, GR) {
   const N = R.N, cm = R.M.byKey[o.c.key];
   let PDl = 0, PLl = 0;
   for (let L = n; L <= N; L++) { const w = R.W.rows[L - 1]; PDl += o.c.trib * (w.dead / w.A); PLl += o.c.trib * PD(L === N ? S.Lr : S.L, 0); }
   const st = cm.st[n - 1], ME = Math.max(Math.abs(st.Msup), Math.abs(st.Minf));
   const PE = cm.NE ? Math.abs(cm.NE[n - 1]) : 0, VE = Math.abs(st.V);
-  return { n, PD: PDl, PL: PLl, PE, ME, VE, Msup: st.Msup, Minf: st.Minf };
+  const gv = (S.gCol !== false && GR && GR[o.c.key]) ? GR[o.c.key][n - 1] : { MDt: 0, MDb: 0, MLt: 0, MLb: 0, VD: 0, VL: 0 };
+  return { n, PD: PDl, PL: PLl, PE, ME, VE, Msup: st.Msup, Minf: st.Minf, ...gv };
 }
 function combos(F, C, ds = 1) {
-  const Mu = ds * F.ME / C.R + C.Mg;
+  // momentos por extremo (superior/inferior) combinados de forma consistente; se toma el mayor
+  const ends = [[F.MDt || 0, F.MLt || 0, Math.abs(F.Msup)], [F.MDb || 0, F.MLb || 0, Math.abs(F.Minf)]];
+  const M = f => Math.max(...ends.map(([d, l, e]) => f(d, l, ds * e / C.R))) + C.Mg;
+  const VD = F.VD || 0, VL = F.VL || 0, VE = F.VE / C.R;
   return [
-    { id: "1.2D+1.6L", Pu: 1.2 * F.PD + 1.6 * F.PL, Mu: C.Mg },
-    { id: "1.2D+L+E", Pu: 1.2 * F.PD + C.fL * F.PL + F.PE / C.R, Mu },
-    { id: "1.2D+L−E", Pu: 1.2 * F.PD + C.fL * F.PL - F.PE / C.R, Mu },
-    { id: "0.9D+E", Pu: 0.9 * F.PD + F.PE / C.R, Mu },
-    { id: "0.9D−E", Pu: 0.9 * F.PD - F.PE / C.R, Mu }
+    { id: "1.4D", Pu: 1.4 * F.PD, Mu: M((d) => 1.4 * d), Vu: 1.4 * VD },
+    { id: "1.2D+1.6L", Pu: 1.2 * F.PD + 1.6 * F.PL, Mu: M((d, l) => 1.2 * d + 1.6 * l), Vu: 1.2 * VD + 1.6 * VL },
+    { id: "1.2D+L+E", Pu: 1.2 * F.PD + C.fL * F.PL + F.PE / C.R, Mu: M((d, l, e) => 1.2 * d + C.fL * l + e), Vu: 1.2 * VD + C.fL * VL + VE },
+    { id: "1.2D+L−E", Pu: 1.2 * F.PD + C.fL * F.PL - F.PE / C.R, Mu: M((d, l, e) => 1.2 * d + C.fL * l + e), Vu: 1.2 * VD + C.fL * VL + VE },
+    { id: "0.9D+E", Pu: 0.9 * F.PD + F.PE / C.R, Mu: M((d, l, e) => 0.9 * d + e), Vu: 0.9 * VD + VE },
+    { id: "0.9D−E", Pu: 0.9 * F.PD - F.PE / C.R, Mu: M((d, l, e) => 0.9 * d + e), Vu: 0.9 * VD + VE }
   ];
 }
 function colSecFor(S, o, C, bar, nb, nh, AbOv) {
@@ -897,8 +1067,8 @@ function colSecFor(S, o, C, bar, nb, nh, AbOv) {
   const h = D === "X" ? t.bx : t.by, b = D === "X" ? t.by : t.bx;
   return pmSection({ b, h, fc: C.fc, fy: C.fy, cover: C.cov, dst: C.dst, bar, nb, nh, spiral: false, AbOv });
 }
-function layoutFor(o, S, nTot, bar, C) {
-  // reparte nTot barras en el perímetro (nb en cara b, nh en cara h), proporcional a las dimensiones
+function layoutFor(o, S, nTot) {
+  if (!ok(nTot) || nTot > 200) return null;
   const D = S.dir, t = o.c.ty, h = D === "X" ? t.bx : t.by, b = D === "X" ? t.by : t.bx;
   let best = null;
   for (let nb = 2; nb <= 12; nb++) { const nh2 = (nTot + 4 - 2 * nb); if (nh2 < 4 || nh2 % 2) continue; const nh = nh2 / 2;
@@ -918,10 +1088,11 @@ function rhoRequired(S, o, C, pts, bar) {
 }
 function provideCol(S, o, C, pts, rhoReq, bar) {
   const t = o.c.ty, Ag = t.bx * t.by, Ab = BARS[bar][1], db = BARS[bar][0];
-  let n = Math.max(4, Math.ceil(Math.max(rhoReq, 0.01) * Ag / Ab - 1e-9));
+  const rq = ok(rhoReq) ? Math.min(rhoReq, 0.04) : 0.04;
+  let n = Math.max(4, Math.ceil(Math.max(rq, 0.01) * Ag / Ab - 1e-9));
   if (n % 2) n++;
   for (let it = 0; it < 30; it++, n += 2) {
-    const lay = layoutFor(o, S, n, bar, C); if (!lay) continue;
+    const lay = layoutFor(o, S, n); if (!lay) continue;
     const sec = colSecFor(S, o, C, bar, lay.nb, lay.nh);
     if (sec.rho > 0.04 + 1e-9) { const cv = pmCurve(sec); return { n, ...lay, sec, cv, ratio: Math.max(0, ...pts.map(p => pmRatio(cv.des, p.Mu, p.Pu))), fail: "ρ > 4 %" }; }
     const smin = Math.max(1.5 * db, 40);
@@ -932,7 +1103,7 @@ function provideCol(S, o, C, pts, rhoReq, bar) {
   }
   return { n, fail: "no cabe" };
 }
-function mnAtP(nom, P0) {   // momento nominal (φ = 1) para una carga axial dada, sobre la rama M ≥ 0
+function mnAtP(nom, P0) {   // momento sobre la curva (rama M ≥ 0) para una carga axial dada
   for (let i = 1; i < nom.length; i++) { const a = nom[i - 1], b = nom[i]; if ((a.P - P0) * (b.P - P0) <= 0 && a.P !== b.P) { const t = (a.P - P0) / (a.P - b.P); return a.M + t * (b.M - a.M); } }
   return 0;
 }
@@ -942,7 +1113,6 @@ function mnMaxRange(nom, Pmin, Pmax) {
   return m;
 }
 function supportedLegs(nf, len, dp, db) {
-  // barras de una cara (nf, con esquinas) → ramas necesarias: esquinas + barras a más de 150 mm libres de una apoyada (C.7.10.5.3)
   const pos = Array.from({ length: nf }, (_, k) => dp + (len - 2 * dp) * k / (nf - 1));
   const sup = new Set([0, nf - 1]);
   let changed = true;
@@ -959,19 +1129,29 @@ function supportedLegs(nf, len, dp, db) {
 function colDesign(S, R, BD) {
   const C = dcfg(S), N = R.N, D = S.dir, T = R.T, bar = BARS[S.ic.bar] ? S.ic.bar : "#6";
   const hbm = P(S.beam.h) / 1000;
-  const sumBk = R.S[D].sum;
+  const GR = colGravity(S, R, BD);
   const rows = [];
-  // Q por piso con cargas mayoradas (C.10-20)
   const Qu = R.Dr.rows.map((r, i) => {
     let Pu = 0; for (let L = i + 1; L <= N; L++) { const w = R.W.rows[L - 1]; Pu += 1.2 * w.dead + C.fL * PD(L === N ? S.Lr : S.L, 0) * w.A; }
     return Pu * r.Dl / (r.V * r.h);
   });
+  // ΣMpr y ΣMn de vigas en cada nudo (con el refuerzo de la pestaña Vigas)
+  const jb = {};
+  for (const fr of BD.frames) for (const lv of fr.levels) for (const sp of lv.spans) {
+    const s = sp.secs;
+    ((jb[sp.x.ka] = jb[sp.x.ka] || {})[lv.L] = jb[sp.x.ka][lv.L] || {}).R = { negPr: s[0].Mpr, posPr: s[1].Mpr, neg: s[0].Mn, pos: s[1].Mn };
+    ((jb[sp.x.kb] = jb[sp.x.kb] || {})[lv.L] = jb[sp.x.kb][lv.L] || {}).L = { negPr: s[3].Mpr, posPr: s[4].Mpr, neg: s[3].Mn, pos: s[4].Mn };
+  }
+  const sumB = (key, L, pr) => {
+    const j = jb[key] && jb[key][L]; if (!j) return 0;
+    const g = (side, k) => j[side] ? j[side][k] : 0;
+    return pr ? Math.max(g("L", "negPr") + g("R", "posPr"), g("L", "posPr") + g("R", "negPr")) : Math.max(g("L", "neg") + g("R", "pos"), g("L", "pos") + g("R", "neg"));
+  };
   for (const o of T.items) {
-    const t = o.c.ty, Ag = t.bx * t.by;
+    const t = o.c.ty;
     const h = D === "X" ? t.bx : t.by, b = D === "X" ? t.by : t.bx;
     for (let n = 1; n <= N; n++) {
-      const F = colForces(S, R, o, n, C);
-      // esbeltez (pórtico no arriostrado)
+      const F = colForces(S, R, o, n, C, GR);
       const sKv = o.k1 + o.k2;
       const psiTop = sKv > 0 ? (o.Kc * (n < N ? 2 : 1)) / sKv : Infinity;
       const psiBot = n === 1 ? PD(S.psiB, 1) : (sKv > 0 ? 2 * o.Kc / sKv : Infinity);
@@ -983,10 +1163,12 @@ function colDesign(S, R, BD) {
       const pts = cb.map(c => ({ Pu: c.Pu, Mu: c.Mu }));
       const rhoR = rhoRequired(S, o, C, pts, bar);
       const pv = provideCol(S, o, C, pts, rhoR, bar);
-      rows.push({ o, n, F, cb, pts, psiTop, psiBot, k, lu, r, klr, slender, Q, ds, rhoR, pv, b, h, Ag, PuMax: Math.max(...cb.map(c => c.Pu)), PuMin: Math.min(...cb.map(c => c.Pu)), Mu: cb[1].Mu });
+      const cE = cb.slice(2);
+      rows.push({ o, n, F, cb, pts, psiTop, psiBot, k, lu, r, klr, slender, Q, ds, rhoR, pv, b, h, Ag: t.bx * t.by,
+        PuMax: Math.max(...cb.map(c => c.Pu)), PuMin: Math.min(...cE.map(c => c.Pu)), PuMaxE: Math.max(...cE.map(c => c.Pu)),
+        Mu: Math.max(...cb.map(c => c.Mu)), VuA: Math.max(...cb.map(c => c.Vu)) });
     }
   }
-  // estribos
   const dstb = BARS[C.dst][0], Ab1 = BARS[C.dst][1], fc = C.fc, fy = C.fy;
   for (const r of rows) {
     const sec = r.pv.sec; if (!sec) continue;
@@ -995,25 +1177,31 @@ function colDesign(S, R, BD) {
     const hx = Math.max(LgB.hx, LgH.hx);
     const bcB = sec.b - 2 * C.cov, bcH = sec.h - 2 * C.cov, Ach = bcB * bcH;
     const k1 = C.dc === "DES" ? 0.3 : 0.2, k2 = C.dc === "DES" ? 0.09 : 0.06;
-    const ashPerS = bc => Math.max(k1 * bc * fc / fy * (r.Ag / Ach - 1), k2 * bc * fc / fy);  // mm²/mm
+    const ashPerS = bc => Math.max(k1 * bc * fc / fy * (r.Ag / Ach - 1), k2 * bc * fc / fy);
     const sConfB = LgB.legs * Ab1 / ashPerS(bcB), sConfH = LgH.legs * Ab1 / ashPerS(bcH);
-    // cortante de diseño
-    const d = sec.h - sec.dp, Pmin = r.PuMin, Pmax = r.PuMax;
-    let Ve, VeTxt;
+    const d = sec.h - sec.dp, Pmin = r.PuMin, Pmax = r.PuMaxE;
+    let Ve, VeTxt, VeCol = NaN, VeBeam = NaN, VeProf = NaN, VeRig = NaN;
     const cvN = r.pv.cv || pmCurve(sec);
     if (C.dc === "DES") {
       const cvP = pmCurve({ ...sec, fy: 1.25 * fy });
       const Mpr = mnMaxRange(cvP.nom, Pmin, Pmax);
-      Ve = Math.max(2 * Mpr / r.lu, r.F.VE / C.R); VeTxt = `2·Mpr/lu = 2·${f1(Mpr)}/${f2(r.lu)}`;
+      VeCol = 2 * Mpr / r.lu;
+      const N2 = R.N, key = r.o.c.key;
+      const sTop = sumB(key, r.n, true), sBot = r.n > 1 ? sumB(key, r.n - 1, true) : 0;
+      const Mt = sTop * (r.n < N2 ? 0.5 : 1), Mb = r.n > 1 ? sBot * 0.5 : Mpr;
+      VeBeam = sTop > 0 ? (Mt + Mb) / r.lu : Infinity;
+      VeProf = sTop / R.h[r.n - 1];
+      Ve = Math.max(Math.min(VeCol, VeBeam), r.F.VE / C.R, r.VuA);
+      VeTxt = `mín(2·Mpr,col/lu = ${f1(VeCol)} ; vigas (ΣMpr,b repartido)/lu = ${ok(VeBeam) && VeBeam < 1e9 ? f1(VeBeam) : "—"})`;
     } else if (C.dc === "DMO" || (C.dc === "DMI" && r.lu <= 5 * hmax / 1000)) {
       const Mn = mnMaxRange(cvN.nom, Pmin, Pmax);
-      const a = 2 * Mn / r.lu, bb = 2 * r.F.VE / C.R;
-      Ve = Math.max(Math.min(a, bb), r.F.VE / C.R); VeTxt = `mín[2Mn/lu = ${f1(a)} ; 2E = ${f1(bb)}]`;
-    } else { Ve = r.F.VE / C.R; VeTxt = "Vu del análisis"; }
-    const Nu = Math.min(...r.cb.slice(1).map(c => c.Pu)) * 1000;
+      const a = 2 * Mn / r.lu, bb = 2 * r.F.VE / C.R + (r.cb[2].Vu - r.F.VE / C.R);
+      Ve = Math.max(Math.min(a, bb), r.VuA); VeTxt = `mín[2Mn/lu = ${f1(a)} ; con 2E = ${f1(bb)}]`;
+    } else { Ve = r.VuA; VeTxt = "Vu del análisis"; }
+    const Nu = Math.min(...r.cb.slice(2).map(c => c.Pu)) * 1000;
     let Vc = (Nu >= 0 ? 0.17 * (1 + Nu / (14 * r.Ag)) : Math.max(0, 0.17 * (1 + 0.29 * Nu / r.Ag))) * Math.sqrt(fc) * sec.b * d / 1000, Vc0 = false;
     if (C.dc === "DES" && Pmax * 1000 < r.Ag * fc / 20) { Vc = 0; Vc0 = true; }
-    const Av = LgB.legs * Ab1;     // ramas paralelas al cortante (cara b)
+    const Av = LgB.legs * Ab1;
     const Vs = Math.max(0, Ve / 0.75 - Vc), VsMax = 0.66 * Math.sqrt(fc) * sec.b * d / 1000;
     const sShear = Vs > 0 ? Av * fy * d / (Vs * 1000) : Infinity;
     let rules, lo, so, sout, rulesOut;
@@ -1025,10 +1213,9 @@ function colDesign(S, R, BD) {
     } else if (C.dc === "DMO") {
       rules = [["8 db", 8 * db], ["16 dest", 16 * dstb], ["b/3", bmin / 3], ["150 mm", 150], ["Ash (b)", sConfB], ["Ash (h)", sConfH], ["cortante", sShear]];
       lo = ru(Math.max(lu / 6, hmax, 500));
-      rulesOut = null;
     } else {
       rules = [["16 db", 16 * db], ["48 dest", 48 * dstb], ["b mín", bmin], ["d/2", d / 2], ["cortante", sShear]];
-      lo = 0; rulesOut = null;
+      lo = 0;
     }
     so = rd(Math.max(50, Math.min(...rules.map(x => x[1]))));
     if (C.dc === "DES") sout = rd(Math.min(...rulesOut.map(x => x[1])));
@@ -1038,33 +1225,28 @@ function colDesign(S, R, BD) {
     if (C.dc === "DMI") { nmid = Math.ceil(lu / so) + 1; total = nmid; }
     else { nlo = 1 + Math.floor((lo - so / 2) / so); nmid = Math.max(0, Math.ceil((lu - 2 * lo) / sout) - 1); total = 2 * nlo + nmid; }
     const AshB = LgB.legs * Ab1, AshH = LgH.legs * Ab1;
-    r.st = { LgB, LgH, hx, rules, rulesOut, lo, so, sout, nlo, nmid, total, Ve, VeTxt, Vc, Vc0, Vs, VsMax, sShear, Av, AshB, AshH, AshReqB: ashPerS(bcB) * so, AshReqH: ashPerS(bcH) * so, okV: Vs <= VsMax };
+    const ashSo = Math.max(ashPerS(bcB), ashPerS(bcH)) * so;
+    r.st = { LgB, LgH, hx, rules, rulesOut, lo, so, sout, nlo, nmid, total, Ve, VeTxt, VeCol, VeBeam, VeProf, Vc, Vc0, Vs, VsMax, sShear, Av, AshB, AshH,
+      AshReqB: ashPerS(bcB) * so, AshReqH: ashPerS(bcH) * so, legsReq: Math.ceil(ashSo / Ab1 - 1e-9), ashPerSB: ashPerS(bcB), bcB, bcH, Ach, k1, k2, okV: Vs <= VsMax };
   }
   // columna fuerte – viga débil (C.21-4)
   const scwb = [];
   if (BD && C.dc !== "DMI") {
     const byKeyN = {}; rows.forEach(r => byKeyN[r.o.c.key + "|" + r.n] = r);
-    for (const fr of BD.frames) for (const lv of fr.levels) {
-      const L = lv.L, mn = {};
-      for (const sp of lv.spans) {
-        const top = sp.secs, MnTopL = mnRect(top[0].As, BD.bw, BD.d, C.fc, C.fy).Mn, MnBotL = mnRect(top[1].As, BD.bw, BD.d, C.fc, C.fy).Mn;
-        const MnTopR = mnRect(top[3].As, BD.bw, BD.d, C.fc, C.fy).Mn, MnBotR = mnRect(top[4].As, BD.bw, BD.d, C.fc, C.fy).Mn;
-        (mn[sp.x.ka] = mn[sp.x.ka] || {}).R = { neg: MnTopL, pos: MnBotL };
-        (mn[sp.x.kb] = mn[sp.x.kb] || {}).L = { neg: MnTopR, pos: MnBotR };
-      }
-      for (const key of Object.keys(mn)) {
-        const j = mn[key];
-        const sMnb = Math.max((j.L ? j.L.neg : 0) + (j.R ? j.R.pos : 0), (j.L ? j.L.pos : 0) + (j.R ? j.R.neg : 0));
-        const below = byKeyN[key + "|" + L], above = byKeyN[key + "|" + (L + 1)];
-        const mc = r => r && r.pv.sec ? mnAtP((r.pv.cv || pmCurve(r.pv.sec)).nom, r.PuMin) : 0;
-        const sMnc = mc(below) + mc(above);
-        scwb.push({ key, name: R.G.at[key].name, n: R.G.at[key].n, L, sMnc, sMnb, ratio: sMnb > 0 ? sMnc / sMnb : Infinity, roof: L === N });
-      }
+    const keys = new Set(); for (const fr of BD.frames) for (const lv of fr.levels) for (const sp of lv.spans) { keys.add(sp.x.ka + "|" + lv.L); keys.add(sp.x.kb + "|" + lv.L); }
+    for (const kl of keys) {
+      const [key, Ls] = kl.split("|"), L = +Ls;
+      const j = jb[key] && jb[key][L]; if (!j) continue;
+      const sMnb = sumB(key, L, false);
+      const below = byKeyN[key + "|" + L], above = byKeyN[key + "|" + (L + 1)];
+      const mc = r => r && r.pv.sec ? mnAtP((r.pv.cv || pmCurve(r.pv.sec)).nom, r.PuMin) : 0;
+      const sMnc = mc(below) + mc(above);
+      scwb.push({ key, name: R.G.at[key].name, n: R.G.at[key].n, L, sMnc, sMnb, McB: mc(below), McA: mc(above), PB: below ? below.PuMin : NaN, PA: above ? above.PuMin : NaN, beams: (j.L ? 1 : 0) + (j.R ? 1 : 0), ratio: sMnb > 0 ? sMnc / sMnb : Infinity, roof: L === N });
     }
   }
   // predimensionamiento (Ag = Pu/(α f′c))
   const pre = T.items.map(o => {
-    const F = colForces(S, R, o, 1, C), Pu = 1.2 * F.PD + 1.6 * F.PL;
+    const F = colForces(S, R, o, 1, C, GR), Pu = 1.2 * F.PD + 1.6 * F.PL;
     const c = o.c, nb = [c.bL, c.bR].filter(Boolean).length + [c.bD, c.bU].filter(Boolean).length;
     const pos = c.interior ? "Interior" : (nb <= 2 ? "Esquinera" : "Borde");
     const al = c.interior ? 0.35 : nb <= 2 ? 0.25 : 0.30;
@@ -1073,7 +1255,32 @@ function colDesign(S, R, BD) {
     const dimOk = C.dc === "DES" ? bmin >= 300 && ratio >= 0.4 : C.dc === "DMO" ? bmin >= 250 : true;
     return { o, Pu, pos, al, Ag, side, t, okA: t.bx * t.by >= Ag, dimOk, ratio, bmin };
   });
-  return { C, rows, scwb, pre, bar, Qu };
+  return { C, rows, scwb, pre, bar, Qu, GR };
+}
+
+/* ---------- desglose por capas (compatibilidad de deformaciones) ---------- */
+function layerBreak(sec, c) {
+  const Es = 200000, ecu = 0.003, fy = sec.fy, fc = sec.fc, b1 = beta1(fc), h = sec.h;
+  const a = Math.min(b1 * c, h), Cc = 0.85 * fc * a * sec.b / 1000, Mc = Cc * (h / 2 - a / 2) / 1000;
+  const L = sec.layers.map((l, i) => {
+    const es = ecu * (c - l.d) / c, fs = Math.max(-fy, Math.min(fy, Es * es));
+    const inBlock = l.d <= a && fs > 0;
+    const F = l.As * (fs - (inBlock ? 0.85 * fc : 0)) / 1000;
+    return { i: i + 1, n: l.n, As: l.As, d: l.d, es, fs, inBlock, F, arm: (h / 2 - l.d) / 1000, M: F * (h / 2 - l.d) / 1000 };
+  });
+  const dt = Math.max(...sec.layers.map(l => l.d));
+  const et = ecu * (dt - c) / c, ey = fy / Es;
+  const phiC = sec.spiral ? 0.75 : 0.65;
+  const phi = et <= ey ? phiC : et >= 0.005 ? 0.9 : phiC + (0.9 - phiC) * (et - ey) / (0.005 - ey);
+  const Pn = Cc + sum(L.map(x => x.F)), Mn = Mc + sum(L.map(x => x.M));
+  return { c, a, Cc, Mc, L, Pn, Mn, et, phi, b1, dt, ey };
+}
+function cForP(sec, Pt) {   // c tal que Pn(c) = Pt (bisección)
+  let lo = 1e-3 * sec.h, hi = 5 * sec.h;
+  const f = c => layerBreak(sec, c).Pn - Pt;
+  if (f(lo) > 0 || f(hi) < 0) return NaN;
+  for (let it = 0; it < 90; it++) { const m = (lo + hi) / 2; if (f(m) > 0) hi = m; else lo = m; }
+  return (lo + hi) / 2;
 }
 
 const A4_DEPS = ["Amazonas", "Antioquia", "Arauca", "Atlántico", "Bogotá D. C.", "Bolívar", "Boyacá", "Caldas", "Caquetá", "Casanare", "Cauca", "Cesar", "Chocó", "Cundinamarca", "Córdoba", "Guainía", "Guaviare", "Huila", "La Guajira", "Magdalena", "Meta", "Nariño", "Norte de Santander", "Putumayo", "Quindío", "Risaralda", "San Andrés, Providencia y Santa Catalina", "Santander", "Sucre", "Tolima", "Valle del Cauca", "Vaupés", "Vichada"];
@@ -2199,6 +2406,302 @@ const A4 = [
 
 
 /* =====================================================================
+   IDIOMA: traducción al inglés por frases sobre el DOM ya dibujado
+   ===================================================================== */
+const EN_PAIRS = [
+// --- cabecera y navegación
+["Fuerza horizontal equivalente en columnas", "Equivalent lateral force on columns"],
+["FHE · excentricidades · Muto (k̄, β, η) · torsión · derivas · diagrama P–M", "ELF · eccentricities · Muto (k̄, β, η) · torsion · drifts · P–M diagram"],
+["Títulos A, B y C", "Titles A, B and C"], ["Norma", "Code"], ["Curso", "Course"], ["Concreto reforzado II · Parcial", "Reinforced Concrete II · Exam"],
+["Unidades", "Units"], ["Ejemplo cargado", "Loaded example"], ["Cargar ejemplo", "Load example"], ["Ejemplo", "Example"],
+["Idioma", "Language"], ["Mis ejercicios", "My exercises"], ["Resumen", "Summary"], ["Datos propios", "Own data"],
+["Nombre del ejercicio", "Exercise name"], ["Nuevo en blanco", "New blank"], ["Copiar datos", "Copy data"], ["Guardar", "Save"],
+["Aún no hay ejercicios guardados. Se guardan en este navegador.", "No saved exercises yet. They are stored in this browser."],
+["Pegar datos copiados (para pasarlos a otro computador o celular)", "Paste copied data (to move it to another computer or phone)"],
+["Cargar datos pegados", "Load pasted data"], ["Guardados", "Saved"], ["Fecha", "Date"], ["Abrir", "Open"], ["Borrar", "Delete"],
+["p. ej. Parcial 4 · punto 1", "e.g. Exam 4 · problem 1"],
+["Etapas del cálculo", "Calculation steps"],
+["Edificio y cargas", "Building and loads"], ["Espectro y FHE", "Spectrum and ELF"], ["Planta y rigideces", "Plan and stiffness"],
+["Cortantes en columnas", "Column shears"], ["Momentos (η)", "Moments (η)"], ["Derivas y período", "Drifts and period"],
+["Fuerzas en elementos", "Member forces"], ["Vigas: cuantía y estribos", "Beams: steel ratio and stirrups"],
+["Columnas: cuantía y estribos", "Columns: steel ratio and ties"], ["Diagrama P–M", "P–M diagram"], ["Fórmulas y guía", "Formulas and guide"],
+["Copiar tabla", "Copy table"], ["Tabla copiada: péguela en Excel", "Table copied: paste it into Excel"], ["Seleccionada: use Ctrl+C", "Selected: press Ctrl+C"],
+["Ejercicio guardado", "Exercise saved"], ["No se pudo guardar en este navegador", "Could not save in this browser"],
+["Escriba un nombre para el ejercicio", "Type a name for the exercise"], ["Ejercicio abierto", "Exercise opened"], ["Ejercicio borrado", "Exercise deleted"],
+["Ejercicio nuevo", "New exercise"], ["Datos copiados: péguelos en «Pegar datos» en otro equipo", "Data copied: paste it in «Paste data» on another device"],
+["Copie el texto del cuadro", "Copy the text in the box"], ["Datos cargados", "Data loaded"], ["El texto pegado no son datos de esta aplicación", "The pasted text is not data from this app"],
+["Valor no válido: use números u operaciones (+ − * / ^)", "Invalid value: use numbers or operations (+ − * / ^)"],
+["Revise los datos: falta algún valor necesario para el cálculo.", "Check the data: a required value is missing."],
+["No se pudo mostrar esta pestaña con los datos actuales", "This tab could not be shown with the current data"],
+["Revise los valores vacíos o con letras.", "Check empty values or values with letters."],
+["Sismo", "Seismic"], ["En X", "In X"], ["En Y", "In Y"],
+// --- edificio y cargas
+["Altura y materiales", "Height and materials"], ["Número de pisos N", "Number of stories N"], ["niveles sobre la base", "levels above the base"],
+["Altura de entrepiso h", "Story height h"], ["una o varias, del piso", "one or several, from story"], ["hacia arriba", "upward"],
+["γ concreto", "γ concrete"], ["Usar Ec manual", "Use manual Ec"], ["valor manual", "manual value"],
+["Losa de entrepiso", "Floor slab"], ["zona crítica", "critical zone"], ["Nervada", "Ribbed"], ["dir.", "way"], ["Maciza", "Solid"], ["Manual", "Manual"],
+["Loseta superior t", "Top slab t"], ["Ancho de nervio bw", "Rib width bw"], ["Altura total h", "Total depth h"], ["Separación de nervios s (c-c)", "Rib spacing s (c-c)"],
+["Peso propio", "Self-weight"], ["Espesor h", "Thickness h"], ["losa maciza", "solid slab"], ["franja de", "strip of"],
+["m³ por", "m³ per"], ["q losa", "q slab"], ["Cargas muertas sobreimpuestas", "Superimposed dead loads"], ["Piso típico", "Typical floor"],
+["Cubierta", "Roof"], ["+ Agregar carga", "+ Add load"], ["Nueva carga", "New load"], ["Quitar carga", "Remove load"],
+["La cubierta solo lleva lo que el enunciado le asigne (por ejemplo, una terraza con losa + instalaciones).", "The roof only carries what the problem assigns to it (e.g. a terrace with slab + services)."],
+["Acabados de piso", "Floor finishes"], ["Particiones móviles", "Movable partitions"], ["Particiones", "Partitions"], ["Instalaciones", "Services"],
+["Mortero de nivelación + baldosa", "Leveling mortar + tile"], ["Cielo raso + ductos + instalaciones", "Ceiling + ducts + MEP"],
+["Mortero de pendiente", "Sloping mortar screed"], ["Impermeabilización", "Waterproofing"], ["Cielo raso y luminarias", "Ceiling and lighting"],
+["Fachada y particiones", "Façade and partitions"], ["Afinado de piso y cubierta", "Floor and roof screed"],
+["Vigas, columnas y fachada", "Beams, columns and façade"], ["Peso de vigas por geometría", "Beam weight from geometry"], ["kN/piso", "kN/floor"],
+["sección en «Planta»", "section in «Plan»"], ["Descontar la altura de la losa en las vigas", "Subtract the slab depth from the beams"],
+["Peso de columnas", "Column weight"], ["arriba", "above"], ["abajo", "below"],
+["kN/m por piso", "kN/m per floor"], ["kN/m² de muro", "kN/m² of wall"], ["kN/m² × altura", "kN/m² × height"],
+["× altura aferente (½ piso arriba + ½ abajo) × perímetro", "× tributary height (½ story above + ½ below) × perimeter"],
+["Fracción de fachada en cubierta", "Façade fraction at roof"], ["Parapeto (solo cubierta)", "Parapet (roof only)"], ["Altura del parapeto", "Parapet height"],
+["Fachada", "Façade"], ["Parapeto", "Parapet"], ["Perímetro", "Perimeter"],
+["Penthouse o masa excéntrica", "Penthouse or eccentric mass"], ["Peso Wp", "Weight Wp"], ["Desfase en x desde el CM", "Offset in x from CM"], ["Desfase en y desde el CM", "Offset in y from CM"],
+["Se suma al peso de la cubierta. Para sismo en X se usa el desfase en y (esy); para sismo en Y, el desfase en x.", "It is added to the roof weight. For X seismic the y offset is used (esy); for Y seismic, the x offset."],
+["Carga viva", "Live load"], ["% de L en el peso sísmico", "% of L in seismic weight"], ["salvo depósitos", "except storage"],
+["Área de planta", "Plan area"], ["Peso sísmico W", "Seismic weight W"], ["Peso sísmico por nivel", "Seismic weight per level"],
+["escriba en «W usado» para imponer un valor del enunciado", "type in «W used» to impose a value from the problem"],
+["Sobreimp.", "Superimp."], ["W calc.", "W calc."], ["W usado (kN)", "W used (kN)"], ["(cubierta)", "(roof)"], ["Extra", "Extra"],
+["sobreimpuestas", "superimposed"], ["vigas", "beams"], ["columnas", "columns"], ["fachada", "façade"], ["parapeto", "parapet"],
+["Área por nivel: escriba otra en la columna de áreas del panel «Planta» o aquí", "Area per level: type another one here"],
+["½ piso", "½ story"],
+// --- sismo
+["Amenaza sísmica", "Seismic hazard"], ["Tomar Aa y Av del municipio (Apéndice A", "Take Aa and Av from the municipality (Appendix A"],
+["Departamento", "Department"], ["Municipio", "Municipality"], ["Perfil de suelo", "Soil profile"], ["Grupo de uso", "Occupancy group"],
+["Ocupación normal (vivienda, oficinas)", "Normal occupancy (housing, offices)"], ["Ocupación especial", "Special occupancy"],
+["Atención a la comunidad", "Community services"], ["Indispensables", "Essential facilities"], ["Otro (manual)", "Other (manual)"],
+["Fa y Fv manuales", "Manual Fa and Fv"], ["Coeficiente sísmico", "Seismic coefficient"], ["Espectro NSR", "NSR spectrum"], ["Cs dado", "Given Cs"], ["Sa manual", "Manual Sa"],
+["Use «Cs dado» cuando el enunciado entregue el coeficiente sísmico (ya incluye suelo y sistema).", "Use «Given Cs» when the problem gives the seismic coefficient (it already includes soil and system)."],
+["Período fundamental", "Fundamental period"], ["Sistema estructural", "Structural system"], ["Tabla", "Table"],
+["Pórticos de concreto resistentes a momentos", "Concrete moment frames"], ["Pórticos de acero resistentes a momentos", "Steel moment frames"],
+["Pórticos de acero arriostrados excéntricamente", "Eccentrically braced steel frames"], ["Demás sistemas estructurales", "All other systems"],
+["T usado en la FHE", "T used in the ELF"], ["T usado (s)", "T used (s)"], ["T usado", "T used"], ["Exponente k", "Exponent k"], ["Según T", "From T"],
+["Espectro elástico de diseño", "Elastic design spectrum"], ["Tramo:", "Branch:"],
+["El cortante basal sale del coeficiente dado; la curva es solo de referencia.", "The base shear comes from the given coefficient; the curve is for reference only."],
+["Fuerza horizontal equivalente · sismo en", "Equivalent lateral force · seismic in"],
+["Fuerza del penthouse", "Penthouse force"], ["Excentricidad estática", "Static eccentricity"], ["Excentricidad de diseño", "Design eccentricity"],
+["B ⟂ al sismo", "B ⟂ to seismic"], ["Sin masa excéntrica", "No eccentric mass"], ["centro de referencia", "reference center"], ["ej.:", "e.g.:"],
+["Iteración del período", "Period iteration"], ["Iteración", "Iteration"], ["T Rayleigh (s)", "T Rayleigh (s)"], ["V prom. (kN)", "V avg. (kN)"],
+["Ta = 0.1N (A.4.2-5) solo aplica a pórticos de 12 pisos o menos con alturas de piso ≤ 3 m. Aquí no se cumple: use Ta = Ct·hn^α.", "Ta = 0.1N (A.4.2-5) only applies to frames of 12 stories or fewer with story heights ≤ 3 m. Not met here: use Ta = Ct·hn^α."],
+["solo aplica a pórticos de", "only applies to frames of"], ["pisos o menos con alturas de piso", "stories or fewer with story heights"], ["Aquí no se cumple: use", "Not met here: use"],
+// --- planta
+["Ejes de la planta", "Plan grid"], ["Ejes en X (nombres)", "X axes (names)"], ["Ejes en Y (nombres)", "Y axes (names)"], ["Luces en X", "X spans"], ["Luces en Y", "Y spans"],
+["separe con espacio", "separate with spaces"], ["Tipos de columna", "Column types"], ["+ Agregar tipo", "+ Add type"], ["Quitar tipo", "Remove type"],
+["bx = lado paralelo a X. Para sismo en X la columna se flexiona con peralte bx.", "bx = side parallel to X. For X seismic the column bends with depth bx."],
+["Inercias fisuradas y longitud", "Cracked inertias and length"], ["Columnas exteriores", "Exterior columns"], ["Columnas interiores", "Interior columns"],
+["Lc para Kc", "Lc for Kc"], ["Empotrada", "Fixed-fixed"],
+["El profe usa", "The professor uses"], ["en vigas", "for beams"], ["en columnas exteriores y", "for exterior columns and"], ["en interiores. «Empotrada» usa", "for interior ones. «Fixed-fixed» uses"],
+["Vigas (sección T o L con la losa)", "Beams (T or L section with the slab)"], ["h total", "total h"], ["hs (loseta)", "hs (top slab)"],
+["Ancho de rigidez", "Stiffness width"], ["Ancho de resistencia", "Strength width"], ["Rectangular", "Rectangular"],
+["Para Kv se usa la columna «Stiffness»", "For Kv the «Stiffness» column is used"], ["Si el enunciado da Kv, escríbalo en la tabla (casilla amarilla).", "If the problem gives Kv, type it in the table (yellow cell)."],
+["Planta · sismo en", "Plan · seismic in"], ["Planta estructural", "Structural plan"], ["columna exterior", "exterior column"], ["columna interior", "interior column"],
+["CM y ± 0.05B", "CM and ± 0.05B"], ["CR (con βKc)", "CR (with βKc)"], ["CM (centroide de paneles)", "CM (panel centroid)"],
+["Columnas en planta", "Columns in plan"],
+["Elija «—» donde no hay columna. Un panel existe si sus cuatro esquinas tienen columna; las columnas con viga en los cuatro lados son interiores.", "Choose «—» where there is no column. A panel exists if its four corners have columns; columns with beams on all four sides are interior."],
+["Rigidez relativa de columnas", "Relative column stiffness"], ["Rigidez relativa de vigas", "Relative beam stiffness"], ["Col.", "Col."], ["Posición", "Position"],
+["A aferente (m²)", "Tributary A (m²)"], ["exterior", "exterior"], ["interior", "interior"], ["Dir.", "Dir."], ["Eje", "Axis"], ["Tramo", "Span"],
+["Kv calc. (mm³)", "Kv calc. (mm³)"], ["Kv usado (mm³)", "Kv used (mm³)"], ["Steiner con alma", "Steiner with web"], ["y aleta", "and flange"],
+["Predimensionamiento de vigas", "Beam preliminary sizing"], ["altura mínima sin calcular deflexiones (m)", "minimum depth without computing deflections (m)"],
+["Luz (m)", "Span (m)"], ["Simplemente apoyada", "Simply supported"], ["Un extremo continuo", "One end continuous"], ["Ambos continuos", "Both ends continuous"], ["Voladizo", "Cantilever"],
+["Factor", "Factor"],
+// --- cortantes
+["Dirección del sismo", "Seismic direction"], ["Sismo en X", "Seismic in X"], ["Sismo en Y", "Seismic in Y"], ["Distancias medidas desde", "Distances measured from"],
+["Centro de masa (profe)", "Center of mass (professor)"], ["CR calculado", "Computed CR"], ["Torsión aplicada", "Applied torsion"],
+["Ay promedio de pisos", "Ay averaged over stories"], ["Ay de cada piso", "Ay of each story"], ["Cortante para es", "Shear for es"], ["Promedio Vi, Vi", "Average Vi, Vi"],
+["Mostrar Ay y %", "Show Ay and %"], ["Fracción", "Fraction"], ["Excentricidad accidental", "Accidental eccentricity"], ["B ⟂ sismo", "B ⟂ seismic"], ["Referencia", "Reference"],
+["Ip (dado)", "Ip (given)"], ["Ip (calculado)", "Ip (computed)"],
+["Rigidez de cortante de las columnas (Muto) · sismo en", "Column shear stiffness (Muto) · seismic in"],
+["con las vigas en la dirección del sismo", "with the beams in the seismic direction"], ["la casilla de k̄ acepta un valor impuesto", "the k̄ cell accepts an imposed value"],
+["columna doblemente empotrada", "fixed-fixed column"], ["Cortante por torsión", "Torsional shear"],
+["ed por piso en la pestaña", "ed per story in tab"], ["la casilla amarilla de", "the yellow cell of"], ["acepta el valor del enunciado", "accepts the value from the problem"],
+["Ay piso", "Ay story"], ["Ay prom.", "Ay avg."], ["piso 1", "story 1"],
+["Momento polar de inercia Ip", "Polar moment of inertia Ip"], ["sismo", "seismic"], ["Usar Ip calculado", "Use computed Ip"], ["Usar Ip del enunciado", "Use Ip from the problem"], ["Ip dado", "Given Ip"],
+["con |", "with |"], ["la torsión se suma a todas las columnas, como el profe", "torsion is added to all columns, like the professor"],
+["con signo; se toma el mayor entre", "signed; the larger of"], ["y es", "and es"],
+["Cortante de diseño por columna (kN)", "Design shear per column (kN)"],
+["la suma supera Vi porque la torsión se suma en el caso más desfavorable de cada columna", "the sum exceeds Vi because torsion is added in each column's worst case"],
+["Desglose por torsión natural y accidental", "Natural and accidental torsion breakdown"], ["Incremento", "Increase"], ["Vdiseño", "Vdesign"],
+// --- momentos
+["Opciones", "Options"], ["Columna", "Column"], ["Todas", "All"], ["Todos", "All"], ["Pórtico (eje)", "Frame (axis)"], ["interpolado en k̄", "interpolated in k̄"],
+["número de pisos (no de niveles)", "number of stories (not levels)"], ["piso contado desde abajo. k̄ es el de la pestaña", "story counted from the bottom. k̄ is the one from tab"],
+["Tabla η0", "η0 table"], ["(bloque ≥ 12)", "(≥ 12 block)"], ["En amarillo las casillas usadas para interpolar.", "Yellow cells are the ones used to interpolate."],
+["m no está en la tabla: se usó el bloque siguiente alineando los pisos altos desde arriba y los bajos desde abajo; confirme con el profe.", "m is not in the table: the next block was used, aligning upper stories from the top and lower ones from the bottom; confirm with the professor."],
+["En m = 10 las filas 4 y 6 son promedio de sus vecinas.", "For m = 10 rows 4 and 6 are the average of their neighbors."],
+["Momentos en columnas · sismo en", "Column moments · seismic in"], ["altura del punto de inflexión", "inflection point height"],
+["N sísmica: + compresión para el sismo en", "Seismic N: + compression for seismic in"], ["Piso n", "Story n"], ["N sísmica (kN)", "Seismic N (kN)"],
+["Momentos y cortante en vigas · eje", "Beam moments and shear · axis"], ["col. de arriba", "column above"], ["col. de abajo", "column below"], ["repartido por Kv", "distributed by Kv"],
+["M izq. (kN·m)", "M left (kN·m)"], ["M der. (kN·m)", "M right (kN·m)"], ["Vviga (kN)", "Vbeam (kN)"],
+// --- derivas
+["Rigidez de entrepiso", "Story stiffness"], ["Muto (columnas)", "Muto (columns)"], ["Dada en el enunciado", "Given in the problem"],
+["Rigidez por piso (de abajo hacia arriba)", "Stiffness per story (bottom to top)"], ["Número de pórticos iguales", "Number of identical frames"],
+["Deriva máxima", "Maximum drift"], ["concreto", "concrete"], ["Período de Rayleigh", "Rayleigh period"], ["T Rayleigh", "T Rayleigh"],
+["K equivalente (pisos en serie)", "Equivalent K (stories in series)"], ["GDL", "DOF"],
+["T Rayleigh supera Cu·Ta: la FHE debe usar Cu·Ta", "T Rayleigh exceeds Cu·Ta: the ELF must use Cu·Ta"], ["Elija «Rayleigh» en la pestaña 2 para iterar.", "Choose «Rayleigh» in tab 2 to iterate."],
+["T Rayleigh ≤ Cu·Ta: puede usarse en la FHE", "T Rayleigh ≤ Cu·Ta: it may be used in the ELF"], ["pestaña", "tab"],
+["Desplazamientos y derivas · sismo en", "Displacements and drifts · seismic in"], ["con fuerzas sin reducir (Fs)", "with unreduced forces (Fs)"],
+["Δ máx. con torsión", "Max Δ with torsion"], ["en la columna más cargada", "at the most loaded column"], ["Deriva", "Drift"],
+["Matriz de rigidez y vector de fuerzas", "Stiffness matrix and force vector"], ["Columnas:", "Columns:"], ["luego", "then"],
+["Edificio de cortante con un grado de libertad por piso.", "Shear building with one degree of freedom per story."],
+["Perfil de derivas", "Drift profile"], ["Deriva (% h)", "Drift (% h)"], ["límite", "limit"], ["centro de masa", "center of mass"],
+["columna más alejada (con torsión)", "farthest column (with torsion)"], ["irregularidad torsional", "torsional irregularity"], ["considerar P-Δ", "consider P-Δ"],
+["Derivas por piso", "Drifts per story"], ["inestable", "unstable"],
+// --- capacidad y combinaciones
+["Capacidad de disipación y combinaciones", "Energy dissipation capacity and combinations"], ["Factor de L con sismo", "L factor with seismic"],
+["Momento adicional en columnas", "Additional column moment"], ["Momentos de gravedad en columnas desde las vigas (desbalance en el nudo)", "Gravity moments in columns from beams (joint unbalance)"],
+["Amenaza sísmica alta", "High seismic hazard"], ["Amenaza sísmica intermedia", "Intermediate seismic hazard"], ["Amenaza sísmica baja", "Low seismic hazard"],
+["capacidad mínima exigida", "minimum required capacity"], ["si el enunciado da la zona, use esa", "if the problem gives the zone, use it"], ["para pórticos de concreto", "for concrete frames"],
+["Cargas de gravedad sobre las vigas", "Gravity loads on beams"], ["Empotramiento (profe)", "Fixed-end (professor)"], ["Coeficientes NSR", "NSR coefficients"],
+["Aferencia", "Tributary"], ["Ancho aferente", "Tributary width"], ["profe", "professor"],
+["Viga continua con extremos exteriores empotrados y apoyos interiores continuos (como el profe)", "Continuous beam with fixed exterior ends and continuous interior supports (as the professor)"],
+["momentos de empotramiento con la carga real de la aferencia (triángulo/trapecio), giros en los apoyos interiores por rigidez (Kv), y V, M+ por estática.", "fixed-end moments with the actual tributary load (triangle/trapezoid), interior support rotations by stiffness (Kv), and V, M+ from statics."],
+["desde el borde continuo cuando llega a uno discontinuo", "from the continuous edge where it meets a discontinuous one"], ["entre bordes iguales", "between edges of the same type"],
+["líneas a 45° desde todas las esquinas", "45° lines from all corners"], ["por cada panel vecino", "for each adjacent panel"],
+["Coeficientes", "Coefficients"], ["extremo", "end span"], ["er apoyo interior", "st interior support"], ["vanos", "spans"], ["demás", "others"],
+["carga uniforme equivalente (área aferente/L)", "equivalent uniform load (tributary area/L)"],
+["Filtro", "Filter"], ["Piso (tabla de columnas)", "Story (column table)"], ["Pórtico (vigas)", "Frame (beams)"],
+["sin reducir; se divide por R", "unreduced; divided by R"], ["M sup/inf", "M top/bot"], ["Combinaciones de la columna", "Column combinations"],
+["M por extremo con gravedad + |E|/R; se reporta el mayor de los dos extremos", "M per end with gravity + |E|/R; the larger of both ends is reported"],
+["Combinación", "Combination"], ["Fuerzas en columnas · sismo en", "Column forces · seismic in"],
+["PD y PL por área aferente", "PD and PL by tributary area"], ["MD, ML por desbalance de las vigas en el nudo", "MD, ML from beam unbalance at the joint"],
+["ME y VE sin reducir (Fs)", "ME and VE unreduced (Fs)"], ["MD sup/inf", "MD top/bot"], ["ML sup/inf", "ML top/bot"], ["ME sup/inf", "ME top/bot"],
+["Pu mín (con E)", "Pu min (with E)"], ["Fuerzas en vigas · eje", "Beam forces · axis"], ["en apoyo", "at support"],
+["MD izq/+/der", "MD left/+/right"], ["ML izq/+/der", "ML left/+/right"], ["VD izq/der", "VD left/right"], ["ME/R izq/der", "ME/R left/right"],
+["A aferente (m²)", "Tributary A (m²)"], ["wD eq.", "wD eq."], ["Mu− izq.", "Mu− left"], ["Mu− der.", "Mu− right"], ["Mu+ centro", "Mu+ mid"], ["Mu+ apoyo", "Mu+ support"],
+// --- vigas
+["Refuerzo", "Reinforcement"], ["Barra de vigas", "Beam bar"], ["Barra de columnas", "Column bar"], ["Estribo", "Tie"], ["Recubrimiento libre al estribo", "Clear cover to tie"],
+["Pórtico y nivel", "Frame and level"], ["Pórtico", "Frame"], ["Nivel", "Level"], ["rec", "cov"], ["dest", "dtie"],
+["Reglas de detallado", "Detailing rules"], ["dos barras continuas", "two continuous bars"], ["arriba y abajo", "top and bottom"],
+["en la cara ≥", "at the face ≥"], ["del M− de esa cara; cualquier sección ≥", "of M− at that face; any section ≥"], ["del máximo en las caras", "of the maximum at the faces"],
+["Estribos cerrados en", "Hoops over"], ["desde la cara, el primero a ≤", "from the face, the first at ≤"], ["Fuera de", "Beyond"],
+["Cortante de diseño con Mpr", "Design shear with Mpr"], ["en ambos extremos sobre Ln", "at both ends over Ln"], ["si la parte sísmica ≥ ½Ve", "if the seismic part ≥ ½Ve"],
+["Cortante de diseño el menor entre Mn en los extremos y", "Design shear the lesser of Mn at the ends and"], ["Dos barras continuas arriba y abajo", "Two continuous bars top and bottom"],
+["Estribos por cortante", "Shear stirrups"], ["paso a paso como el profe", "step by step as the professor"], ["nivel", "level"],
+["Cantidad", "Count"], ["zonas", "zones"], ["centro", "middle"], ["primer estribo a", "first stirrup at"], ["s por cortante", "s from shear"], ["solo mínimo", "minimum only"],
+["Cuantía de vigas · eje", "Beam steel ratio · axis"], ["As diseño incluye As mín y las relaciones M+/M− de", "Design As includes As min and the M+/M− ratios of"],
+["sección rectangular", "rectangular section"], ["Sección", "Section"], ["As req (mm²)", "As req (mm²)"], ["As diseño (mm²)", "Design As (mm²)"], ["Barras", "Bars"],
+["As prov (mm²)", "As prov (mm²)"], ["ρ prov", "ρ prov"], ["Estado", "Status"], ["Izq.", "Left"], ["Der.", "Right"], ["Centro", "Mid"], ["capas", "layers"],
+["Cumple", "OK"], ["No cumple", "Not OK"], ["Revisar", "Check"], ["Sección corta", "Section too small"], ["Vs excede", "Vs exceeds"],
+["Estribos de vigas", "Beam stirrups"], ["ramas", "legs"], ["V sismo", "V seismic"], ["V grav.", "V grav."], ["s cortante (mm)", "s shear (mm)"],
+["so en 2h (mm)", "so in 2h (mm)"], ["so en", "so in"], ["s centro (mm)", "s middle (mm)"], ["# en 2h (c/u)", "# in 2h (each)"], ["# centro", "# middle"], ["Total estribos", "Total stirrups"],
+["en DES", "in DES"], ["en DMO", "in DMO"],
+// --- columnas
+["Ψ en la base (piso", "Ψ at base (story"], ["empotramiento práctico", "practical fixity"], ["ideal", "ideal"],
+["La cuantía requerida se busca con", "The required ratio is searched with"], ["barras por cara y área de barra continua", "bars per face and continuous bar area"],
+["luego se elige el número entero de barras", "then the integer number of bars"], ["que cumple todas las combinaciones", "that satisfies all combinations is chosen"],
+["Si la columna es esbelta", "If the column is slender"], ["se multiplica por", "is multiplied by"],
+["Detalle: columna", "Detail: column"], ["por cara b", "per face b"], ["por cara h", "per face h"], ["h viga", "h beam"],
+["Núcleo", "Core"], ["a la cara exterior del estribo", "to the outside of the tie"], ["Con so", "With so"], ["Ash req", "Ash req"],
+["necesarias", "required"], ["hay", "provided"], ["s fuera de lo", "s outside lo"],
+["fórmula simplificada del profe", "professor's simplified formula"], ["con lu en vez de h da", "with lu instead of h gives"],
+["vigas (ΣMpr,b repartido)", "beams (ΣMpr,b distributed)"], ["Estribos:", "Ties:"], ["primero a", "first at"], ["en cada lo +", "in each lo +"], ["en el centro", "in the middle"], ["por piso", "per story"],
+["Alternativa de", "Alternative of"], ["de fyt", "of fyt"], ["cada", "every"], ["con ramas a no más de", "with legs no farther than"], ["ni", "nor"],
+["Cuantía de columnas · sismo en", "Column steel ratio · seismic in"], ["revisión con las", "check with the"], ["combinaciones en el diagrama P–M", "combinations on the P–M diagram"],
+["Pu máx (kN)", "Pu max (kN)"], ["Pu mín (kN)", "Pu min (kN)"], ["Utilización", "Utilization"],
+["Estribos de columnas", "Column ties"], ["Ramas b × h", "Legs b × h"], ["total por piso (sin contar el nudo)", "total per story (joint not counted)"],
+["Columna fuerte – viga débil", "Strong column – weak beam"], ["Mnc con la Pu que da el menor Mn (la mínima con sismo)", "Mnc with the Pu that gives the lowest Mn (minimum with seismic)"],
+["en nudos de borde solo llega una viga", "only one beam frames into edge joints"], ["Nudo", "Joint"], ["Mnc abajo", "Mnc below"], ["Mnc arriba", "Mnc above"], ["no aplica", "n/a"],
+["Esbeltez (pórtico no arriostrado)", "Slenderness (unbraced frame)"], ["si no", "otherwise"], ["ignorar si", "ignore if"], ["Ψ sup.", "Ψ top"], ["Ψ inf.", "Ψ bot."],
+["¿Esbelta?", "Slender?"], ["esbelta", "slender"], ["corta", "short"],
+["Predimensionamiento de columnas", "Column preliminary sizing"], ["esquinera", "corner"], ["borde", "edge"], ["Pu piso", "Pu story"],
+["Ag req (m²)", "Ag req (m²)"], ["lado req (mm)", "req. side (mm)"], ["Adoptada (mm)", "Adopted (mm)"], ["Área", "Area"], ["Dimensiones", "Dimensions"],
+["Esquinera", "Corner"], ["Borde", "Edge"], ["Interior", "Interior"], ["Pequeña", "Too small"],
+// --- diagrama P–M
+["Columna y sección", "Column and section"], ["Columna del análisis", "Column from the analysis"], ["Usar la sección del tipo de la columna", "Use the column type section"],
+["b (⟂ a la flexión)", "b (⟂ to bending)"], ["h (en el plano de flexión)", "h (in the bending plane)"], ["Recubrimiento libre", "Clear cover"],
+["Barra longitudinal", "Longitudinal bar"], ["Barras por cara b", "Bars per face b"], ["Barras por cara h", "Bars per face h"], ["Refuerzo en espiral", "Spiral reinforcement"],
+["Sep. libre", "Clear sp."], ["debe estar entre", "must be between"], ["Separación libre", "Clear spacing"],
+["Puntos adicionales", "Additional points"], ["Pu Mu por línea (kN y kN·m), por ejemplo dados en el enunciado", "Pu Mu per line (kN and kN·m), e.g. given in the problem"],
+["Puntos del análisis", "Analysis points"], ["PE de las vigas", "PE from the beams"], ["PD, PL por área aferente", "PD, PL by tributary area"],
+["φMn balanceado", "balanced φMn"], ["Utilización máx.", "Max utilization"], ["Diagrama de interacción · columna", "Interaction diagram · column"],
+["balanceado", "balanced"], ["nominal (Pn, Mn)", "nominal (Pn, Mn)"], ["diseño (φPn, φMn)", "design (φPn, φMn)"], ["punto que cumple", "point OK"], ["punto que no cumple", "point not OK"],
+["Sugerir refuerzo mínimo", "Suggest minimum reinforcement"], ["Mínimo que cumple", "Minimum that works"], ["Usar este refuerzo", "Use this reinforcement"],
+["Ninguna combinación de barras #5–#10 con ρ ≤ 4 % resiste todos los puntos: aumente la sección.", "No bar combination #5–#10 with ρ ≤ 4 % resists all points: enlarge the section."],
+["Revisión de puntos de diseño", "Design point check"], ["relación sobre el rayo desde el origen (misma excentricidad)", "ratio along the ray from the origin (same eccentricity)"],
+["Punto", "Point"], ["Origen", "Source"], ["capacidad", "capacity"], ["análisis", "analysis"],
+["Puntos notables", "Key points"], ["Compresión pura", "Pure compression"], ["Balanceado", "Balanced"], ["Límite tracción", "Tension limit"], ["Flexión pura", "Pure bending"], ["Tracción pura", "Pure tension"],
+["Puntos del diagrama (como el profe)", "Diagram points (as the professor)"], ["deformación de la capa extrema en tracción", "strain of the extreme tension layer"],
+["compresión uniforme", "uniform compression"], ["flexión pura", "pure bending"], ["tracción pura", "pure tension"], ["estribos", "ties"],
+["Desglose para", "Breakdown for"], ["Punto B", "Point B"], ["Punto C (balanceado)", "Point C (balanced)"], ["Punto D", "Point D"], ["Punto E", "Point E"],
+["c dado", "given c"], ["Pn dado (busca c)", "given Pn (finds c)"], ["p. ej. Pu de la combinación", "e.g. Pu from the combination"],
+["Desglose por capas", "Layer breakdown"], ["punto C balanceado", "point C balanced"], ["punto B", "point B"], ["punto D", "point D"], ["punto E", "point E"],
+["compresión", "compression"], ["en el bloque se resta", "inside the block subtract"], ["en el bloque restar", "inside the block subtract"],
+["Capa", "Layer"], ["¿en a?", "in a?"], ["brazo", "arm"], ["Concreto", "Concrete"], ["fluye", "yields"], ["sí", "yes"],
+["Coeficientes C1–C4 para φPn y φMn", "C1–C4 coefficients for φPn and φMn"], ["limitado a", "limited to"],
+["Puntos para c", "Points for c"], ["compatibilidad de deformaciones, bloque de Whitney", "strain compatibility, Whitney block"],
+["Cortante en la columna · piso", "Column shear · story"], ["Ramas del estribo", "Tie legs"], ["Nu mínimo (combinaciones con E)", "Minimum Nu (combinations with E)"],
+["s requerido", "required s"], ["s máx.", "max s"], ["s a usar", "s to use"], ["Revise además el confinamiento de", "Also check the confinement of"], ["en la zona lo, que suele gobernar.", "in the lo zone, which usually governs."],
+["sección insuficiente", "insufficient section"],
+["Flexión biaxial (Bresler)", "Biaxial bending (Bresler)"], ["si no,", "otherwise,"], ["Método", "Method"], ["Relación", "Ratio"], ["lineal", "linear"], ["máx", "max"], ["mín", "min"],
+["Sección de la columna", "Column section"], ["Diagrama de interacción P–M", "P–M interaction diagram"], ["Derivas", "Drifts"],
+// --- guía
+["Recorrido del método (como lo hace el profe)", "Method walkthrough (as the professor does it)"],
+["Peso sísmico Wi.", "Seismic weight Wi."], ["Losa nervada por zona crítica (V del módulo s×s), sobreimpuestas por m², vigas y columnas por volumen, fachada por metro de perímetro (½ en cubierta), parapeto y penthouse en cubierta.", "Ribbed slab by critical zone (V of the s×s module), superimposed loads per m², beams and columns by volume, façade per meter of perimeter (½ at roof), parapet and penthouse at roof."],
+["Cortante basal.", "Base shear."], ["o Cs·W si lo dan", "or Cs·W if given"], ["FHE.", "ELF."], ["por encima", "above"], ["desde arriba", "from the top"], ["hasta", "up to"],
+["Excentricidad.", "Eccentricity."], ["con B perpendicular al sismo", "with B perpendicular to the seismic direction"], ["Rigideces.", "Stiffness."],
+["Vigas: beff de rigidez, IT por Steiner", "Beams: stiffness beff, IT by Steiner"], ["Muto.", "Muto."], ["Traslación", "Translation"],
+["Torsión.", "Torsion."], ["por piso; Ay,ave = promedio", "per story; Ay,ave = average"], ["Cortante por columna.", "Shear per column."], ["Momentos.", "Moments."],
+["de la tabla (m pisos, piso n, k̄)", "from the table (m stories, story n, k̄)"], ["Nudo: ΣM a las vigas por rigidez", "Joint: ΣM to the beams by stiffness"],
+["Derivas.", "Drifts."], ["o la dada", "or the given one"], ["Fuerzas en elementos.", "Member forces."],
+["Columnas: PD, PL por área aferente, PE por cortante de vigas. Vigas: cargas a", "Columns: PD, PL by tributary area, PE from beam shears. Beams: loads at"],
+["o por ancho aferente, momentos de gravedad por coeficientes, combinaciones", "or by tributary width, gravity moments by coefficients, combinations"],
+["Vigas.", "Beams."], ["del M− en la cara. Estribos en", "of M− at the face. Stirrups in"], ["Ve con Mpr (DES) o", "Ve with Mpr (DES) or"],
+["Columnas.", "Columns."], ["Esbeltez", "Slenderness"], ["Ash con", "Ash with"], ["Diagrama P–M.", "P–M diagram."], ["Compatibilidad con", "Compatibility with"],
+["Puntos con", "Points with"], ["Biaxial con Bresler.", "Biaxial with Bresler."], 
+["Recomendaciones del profe", "Professor's recommendations"],
+["Predimensionamiento de vigas: usar los valores normativos de la Tabla", "Beam preliminary sizing: use the code values of Table"], ["La viga crítica es la de mayor luz.", "The critical beam is the longest one."],
+["Columnas sobredimensionadas: si las cargas están mal, la columna queda mal. Revise el peso por zona crítica de la losa.", "Oversized columns: if loads are wrong, the column is wrong. Check the slab weight by critical zone."],
+["Siempre calcular las derivas", "Always compute the drifts"],
+["Errores típicos", "Common mistakes"], ["Usar el ancho efectivo de resistencia en vez del de rigidez para Kv.", "Using the strength effective width instead of the stiffness one for Kv."],
+["Contar m como niveles en vez de pisos en la tabla", "Counting m as levels instead of stories in table"],
+["Usar la dimensión paralela al sismo en", "Using the dimension parallel to the seismic direction in"],
+["Olvidar la parte de la otra dirección en Ip (si no la dan, hay que calcular βKc en la otra dirección).", "Forgetting the other direction's part of Ip (if not given, compute βKc in the other direction)."],
+["Mezclar potencias de", "Mixing powers of"], ["entre Kv y Kc al calcular k̄ (aquí todo está en mm³).", "between Kv and Kc when computing k̄ (here everything is in mm³)."],
+["Llevar la cubierta con particiones y acabados cuando el enunciado no los pone.", "Loading the roof with partitions and finishes when the problem does not include them."],
+["Cómo usar la app en el parcial", "How to use the app in the exam"],
+["datos de losa y cargas del enunciado. Si dan W por piso, escríbalo en «W usado».", "slab data and loads from the problem. If W per floor is given, type it in «W used»."],
+["«Cs dado» o el municipio y suelo. Las columnas amarillas son las de la hoja del parcial.", "«Given Cs» or the municipality and soil. Yellow columns are the ones on the exam sheet."],
+["ejes, luces, tipos de columna. Si dan las rigideces de vigas, escríbalas en «Kv usado».", "axes, spans, column types. If beam stiffnesses are given, type them in «Kv used»."],
+["si dan Ip o las distancias y, escríbalos en las casillas amarillas.", "if Ip or the y distances are given, type them in the yellow cells."],
+["elija DES, DMO o DMI y las barras; salen las fuerzas de cada elemento, la cuantía, las barras y los estribos (separación y cantidad).", "choose DES, DMO or DMI and the bars; you get the forces in each member, the steel ratio, the bars and the ties (spacing and count)."],
+["Los datos se guardan en este navegador. «Cargar ejemplo» restaura un ejercicio de muestra.", "Data is saved in this browser. «Load example» restores a sample exercise."],
+["Pestañas", "Tabs"], ["Pestaña", "Tab"],
+// --- palabras sueltas frecuentes (respaldo)
+["Pisos", "Floors"], ["Piso", "Story"], ["piso", "story"], ["pisos", "stories"], ["Vigas", "Beams"], ["Columnas", "Columns"], ["Losa", "Slab"], ["Carga", "Load"], ["Tipo", "Type"],
+["Planta", "Plan"], ["Torsión", "Torsion"], ["Momentos", "Moments"], ["Puntos", "Points"], ["columna", "column"], ["viga", "beam"], ["eje", "axis"],
+["con", "with"], ["sin", "without"], ["por", "per"], ["para", "for"], ["entre", "between"], ["desde", "from"], ["altura", "height"], ["perímetro", "perimeter"],
+["total", "total"], ["Total", "Total"], ["cortante", "shear"], ["Muto", "Muto"], ["dado", "given"], ["calculado", "computed"], ["usado", "used"], ["mín.", "min."], ["máx.", "max."],
+["Vu del análisis", "Vu from analysis"], ["requerido", "required"], ["aquí", "here"], ["Penthouse", "Penthouse"], ["Rayleigh", "Rayleigh"], ["Bresler", "Bresler"],
+["momentos de empotramiento con la carga real de la aferencia (triángulo/trapecio), giros en los apoyos", "fixed-end moments with the actual tributary load (triangle/trapezoid), rotations at the interior"],
+["interiores por rigidez (Kv), y V, M+ por estática.", "supports by stiffness (Kv), and V, M+ from statics."],
+["de 2 ramas", "with 2 legs"], ["# en lo (c/u)", "# in lo (each)"], ["en lo (c/u)", "in lo (each)"], ["As de Mu", "As from Mu"], ["o", "or"],
+["Coeficientes (C.13.5.5.3)", "Coefficients (C.13.5.5.3)"], ["exterior", "exterior"]
+
+];
+const EN_SORTED = EN_PAIRS.filter(p => p[0] && p[1]).sort((a, b) => b[0].length - a[0].length);
+const EN_FIRST = {};
+for (const p of EN_SORTED) { const ch = p[0][0]; (EN_FIRST[ch] = EN_FIRST[ch] || []).push(p); }
+function trS(s) {
+  if (!s || !/[A-Za-zÁÉÍÓÚáéíóúñÑ]/.test(s)) return s;
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const cands = EN_FIRST[s[i]];
+    let hit = null;
+    if (cands) for (const p of cands) { if (s.startsWith(p[0], i)) { const prev = i > 0 ? s[i - 1] : " ", next = s[i + p[0].length] || " "; if (!/[A-Za-zÁÉÍÓÚáéíóúñÑ]/.test(prev) || !/[A-Za-zÁÉÍÓÚáéíóúñÑ]/.test(p[0][0])) { if (!/[A-Za-zÁÉÍÓÚáéíóúñÑ]/.test(next) || !/[A-Za-zÁÉÍÓÚáéíóúñÑ]/.test(p[0][p[0].length - 1])) { hit = p; break; } } } }
+    if (hit) { out += hit[1]; i += hit[0].length; } else { out += s[i]; i++; }
+  }
+  return out;
+}
+function translateDOM(root) {
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: n => (n.parentNode && /^(SCRIPT|STYLE|TEXTAREA)$/.test(n.parentNode.nodeName)) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+  const nodes = []; while (w.nextNode()) nodes.push(w.currentNode);
+  for (const n of nodes) { const t = n.nodeValue; if (t && t.trim()) { const r = trS(t); if (r !== t) n.nodeValue = r; } }
+  root.querySelectorAll("[placeholder],[title],[aria-label]").forEach(el => {
+    for (const a of ["placeholder", "title", "aria-label"]) { const v = el.getAttribute(a); if (v) { const r = trS(v); if (r !== v) el.setAttribute(a, r); } }
+  });
+}
+
+/* =====================================================================
    VISTAS DE DISEÑO: fuerzas, vigas y columnas
    ===================================================================== */
 function zoneTxt() {
@@ -2209,43 +2712,66 @@ function zoneTxt() {
 function cfgCard(extra = "") {
   const C = dcfg(S);
   return card("Capacidad de disipación y combinaciones", `${SG("dc", [["DES", "DES"], ["DMO", "DMO"], ["DMI", "DMI"]])}
-    <div class="fields" style="margin-top:10px">${FI("R0", "R0", "", { ph: DC[C.dc].R0 + " (auto)" })}${FI("pa", "φa", "")}${FI("pp", "φp", "")}${FI("pr", "φr", "")}${FI("fL", "Factor de L con sismo", "")}${FI("Mg", "M de gravedad en columnas", "kN·m")}</div>
+    <div class="fields" style="margin-top:10px">${FI("R0", "R0", "", { ph: DC[C.dc].R0 + " (auto)" })}${FI("pa", "φa", "")}${FI("pp", "φp", "")}${FI("pr", "φr", "")}${FI("fL", "Factor de L con sismo", "", { hint: "1.0, o 0.5 (B.2.4.2.2)" })}${FI("Mg", "Momento adicional en columnas", "kN·m")}</div>
+    <div class="row" style="margin-top:8px">${CK("gCol", "Momentos de gravedad en columnas desde las vigas (desbalance en el nudo)")}</div>
     <div class="formula">R = φa·φp·φr·R0 = ${f2(C.R)}     E = Fs/R
-U = 1.2D + 1.6L        U = 1.2D + ${f2(C.fL)}L ± E        U = 0.9D ± E</div>
+U = 1.4D     U = 1.2D + 1.6L     U = 1.2D + ${f2(C.fL)}L ± E     U = 0.9D ± E   (B.2.4-1 a B.2.4-7)</div>
     <p class="note">${zoneTxt()} R0 para pórticos de concreto: DES 7.0 · DMO 5.0 · DMI 2.5 (Tabla A.3-3).</p>${extra}`, "A.3 · B.2.4");
 }
 function matCard() {
   const bars = Object.keys(BARS).map(b => [b, `${b} · Ø${BARS[b][0]} mm · ${BARS[b][1]} mm²`]);
-  return card("Refuerzo", `<div class="fields two">${FS("bBar", "Barra de vigas", bars)}${FS("ic.bar", "Barra de columnas", bars)}${FS("dst", "Estribo", [["#3", "#3 · Ø9.5 mm"], ["#4", "#4 · Ø12.7 mm"]])}${FI("cov", "Recubrimiento libre", "mm")}</div>`, "C.7.7");
+  return card("Refuerzo", `<div class="fields two">${FS("bBar", "Barra de vigas", bars)}${FS("ic.bar", "Barra de columnas", bars)}${FS("dst", "Estribo", [["#3", "#3 · Ø9.5 mm"], ["#4", "#4 · Ø12.7 mm"]])}${FI("cov", "Recubrimiento libre al estribo", "mm")}</div>`, "C.7.7");
+}
+function gravCard() {
+  return card("Cargas de gravedad sobre las vigas", `${SG("bmMeth", [["fem", "Empotramiento (profe)"], ["coef", "Coeficientes NSR"]])}
+    <div style="margin-top:8px">${SG("trib", [["60", "Aferencia 60°/45°"], ["45", "Aferencia 45°"], ["ancho", "Ancho aferente"]])}</div>
+    <div class="formula">${S.bmMeth === "coef" ? `Coeficientes (C.13.5.5.3): exterior wLn²/16, + extremo wLn²/14, + interior wLn²/16,
+1er apoyo interior wLn²/9 (2 vanos) o wLn²/10, demás wLn²/11; V = 1.15wLn/2 en el 1er apoyo interior.
+w = carga uniforme equivalente (área aferente/L).` :
+      `Viga continua con extremos exteriores empotrados y apoyos interiores continuos (como el profe):
+momentos de empotramiento con la carga real de la aferencia (triángulo/trapecio), giros en los apoyos
+interiores por rigidez (Kv), y V, M+ por estática.`}
+Aferencia: ${S.trib === "ancho" ? "w = q·c/2 por cada panel vecino" : S.trib === "45" ? "líneas a 45° desde todas las esquinas" : "60° desde el borde continuo cuando llega a uno discontinuo; 45° entre bordes iguales"}</div>`, S.bmMeth === "coef" ? "C.13.5.5" : "profe");
 }
 
 /* ---------- pestaña: fuerzas en los elementos ---------- */
 function vFuer() {
-  const C = dcfg(S), N = R.N, D = S.dir, BD = beamDesign(S, R);
+  const C = dcfg(S), N = R.N, D = S.dir, BD = beamDesign(S, R), GR = colGravity(S, R, BD);
   const stSel = S.fSt === "all" ? null : Math.max(1, Math.min(N, Math.round(PD(S.fSt, 1))));
   const crow = [];
   for (const o of R.T.items) for (let n = N; n >= 1; n--) {
     if (stSel && n !== stSel) continue;
-    const F = colForces(S, R, o, n, C), cb = combos(F, C);
-    crow.push([L(n === N || stSel ? `<b>${o.c.n} · ${o.c.name}</b>` : ""), L(n), f0(F.PD), f0(F.PL), f0(F.PE), f1(F.VE), f1(F.Msup), f1(F.Minf), { v: f0(Math.max(...cb.map(c => c.Pu))), c: "hl" }, { v: f0(Math.min(...cb.map(c => c.Pu))), c: "hl" }, { v: f1(cb[1].Mu), c: "hl" }, { v: f1(F.VE / C.R), c: "hl" }]);
+    const F = colForces(S, R, o, n, C, GR), cb = combos(F, C);
+    const cE = cb.slice(2);
+    crow.push([L(n === N || stSel ? `<b>${o.c.n} · ${o.c.name}</b>` : ""), L(n), f0(F.PD), f0(F.PL), f0(F.PE), f1(F.MDt) + " / " + f1(F.MDb), f1(F.MLt) + " / " + f1(F.MLb), f1(F.Msup) + " / " + f1(F.Minf), f1(F.VD), f1(F.VE),
+      { v: f0(Math.max(...cb.map(c => c.Pu))), c: "hl" }, { v: f0(Math.min(...cE.map(c => c.Pu))), c: "hl" }, { v: f1(Math.max(...cb.map(c => c.Mu))), c: "hl" }, { v: f1(Math.max(...cb.map(c => c.Vu))), c: "hl" }]);
   }
   const fr = BD.frames[Math.max(0, Math.min(BD.frames.length - 1, Math.round(PD(S.frame, 0))))];
   const brow = [];
   if (fr) for (let li = fr.levels.length - 1; li >= 0; li--) for (const sp of fr.levels[li].spans) {
-    const e = sp.ends;
-    brow.push([L(sp.L), L(sp.x.b.span), f2(sp.Ln), f1(sp.g.wD), f1(sp.g.wL), f1(sp.wu1), f1(e[0].Mg1), f1(sp.Mmid), f1(e[1].Mg1), f1(e[0].ME), f1(e[1].ME), f1(sp.VE),
-      { v: f1(e[0].Mneg), c: "hl" }, { v: f1(Math.max(e[0].Mpos, e[1].Mpos)), c: "hl" }, { v: f1(e[1].Mneg), c: "hl" }, { v: f1(Math.max(e[0].Vu, e[1].Vu)), c: "hl" }]);
+    const e = sp.ends, g = sp.g;
+    brow.push([L(sp.L), L(sp.x.b.span), f2(sp.Ln), f1(g.prof.area), f1(g.prof.wDeq), f1(g.prof.wLeq),
+      f1(g.D.Ml) + " / " + f1(g.D.Mp) + " / " + f1(g.D.Mr), f1(g.L.Ml) + " / " + f1(g.L.Mp) + " / " + f1(g.L.Mr), f1(g.D.Vl) + " / " + f1(g.D.Vr),
+      f1(e[0].ME) + " / " + f1(e[1].ME), f1(sp.VE),
+      { v: f1(e[0].Mneg), c: "hl" }, { v: f1(sp.Mmid), c: "hl" }, { v: f1(e[1].Mneg), c: "hl" }, { v: f1(Math.max(e[0].Mpos, e[1].Mpos)), c: "hl" }, { v: f1(Math.max(e[0].Vu, e[1].Vu)), c: "hl" }]);
   }
-  const left = `${cfgCard()}
-    ${card("Cargas sobre las vigas", `${SG("trib", [["45", "Áreas aferentes a 45°"], ["ancho", "Ancho aferente"]])}
-      <div class="formula">45°: lado corto w = q·a/3 (triángulo)
-     lado largo w = q·c/6·(3 − (c/a)²) (trapecio)
-Ancho aferente: w = q·c/2 por cada panel vecino
-+ peso propio del alma + fachada (o parapeto) en vigas de borde</div>
-      <p class="note">Momentos de gravedad con los coeficientes de la NSR-10 (C.13.5.5.3): exterior wLn²/16, positivo extremo wLn²/14, positivo interior wLn²/16, primer apoyo interior wLn²/9 (2 vanos) o wLn²/10, demás apoyos wLn²/11; cortante 1.15wLn/2 en el primer apoyo interior. Exige luces parecidas (la mayor ≤ 1.2 la menor).</p>`, "C.13.5.5")}
-    ${card("Filtro", `<div class="fields two">${FS("fSt", "Piso (columnas)", [["all", "Todos"], ...[...Array(N)].map((_, i) => [i + 1, "Piso " + (i + 1)])])}${FS("frame", "Pórtico (vigas)", BD.frames.map((f, i) => [i, "Eje " + f.line]))}</div>`)}`;
-  const right = `${table("tfcol", [{ h: "Columna", c: "l" }, { h: "Piso", c: "l" }, "PD (kN)", "PL (kN)", "PE (kN)", "VE (kN)", "MEsup (kN·m)", "MEinf (kN·m)", { h: "Pu máx", c: "hl" }, { h: "Pu mín", c: "hl" }, { h: "Mu = ME/R + Mg", c: "hl" }, { h: "Vu = VE/R", c: "hl" }], crow, { title: `Fuerzas en columnas · sismo en ${D}`, sub: "PD y PL por área aferente · PE = carga axial sísmica por cortante de vigas · ME y VE sin reducir (Fs)" })}
-    ${table("tfbeam", [{ h: "Nivel", c: "l" }, { h: "Tramo", c: "l" }, "Ln (m)", "wD (kN/m)", "wL (kN/m)", "wu (kN/m)", "Mg− izq.", "Mg+ centro", "Mg− der.", "ME/R izq.", "ME/R der.", "VE/R", { h: "Mu− izq.", c: "hl" }, { h: "Mu+ apoyo", c: "hl" }, { h: "Mu− der.", c: "hl" }, { h: "Vu", c: "hl" }], brow, { title: `Fuerzas en vigas · eje ${fr ? esc(fr.line) : ""}`, sub: "kN·m y kN · Mg con 1.2D+1.6L · Mu− = máx(1.2D+1.6L ; 1.2D+L + E) · Mu+ en apoyo = E − 0.9D" })}`;
+  // combinaciones de una columna, como en la hoja del profe
+  const sel = R.T.items.find(o => String(o.c.n) === String(S.ic.col)) || R.T.items[0];
+  const si = Math.max(1, Math.min(N, Math.round(PD(S.ic.story, 1))));
+  let one = "";
+  if (sel) {
+    const F = colForces(S, R, sel, si, C, GR), cb = combos(F, C);
+    one = `<div class="formula">Columna ${sel.c.n} (${sel.c.name}), piso ${si}:
+D:  P = ${f1(F.PD)}   M sup/inf = ${f1(F.MDt)} / ${f1(F.MDb)}   V = ${f1(F.VD)}
+L:  P = ${f1(F.PL)}   M sup/inf = ${f1(F.MLt)} / ${f1(F.MLb)}   V = ${f1(F.VL)}
+E:  P = ±${f1(F.PE)}   M sup/inf = ±${f1(Math.abs(F.Msup))} / ±${f1(Math.abs(F.Minf))}   V = ±${f1(F.VE)}   (sin reducir; se divide por R = ${f2(C.R)})</div>` +
+      table("tfone", [{ h: "Combinación", c: "l" }, { h: "Pu (kN)", c: "hl" }, { h: "Mu (kN·m)", c: "hl" }, { h: "Vu (kN)", c: "hl" }], cb.map(c => [L(c.id), { v: f0(c.Pu), c: "hl" }, { v: f1(c.Mu), c: "hl" }, { v: f1(c.Vu), c: "hl" }]), { title: "Combinaciones de la columna", sub: "M por extremo con gravedad + |E|/R; se reporta el mayor de los dos extremos" });
+  }
+  const left = `${cfgCard()}${gravCard()}
+    ${card("Filtro", `<div class="fields two">${FS("fSt", "Piso (tabla de columnas)", [["all", "Todos"], ...[...Array(N)].map((_, i) => [i + 1, "Piso " + (i + 1)])])}${FS("frame", "Pórtico (vigas)", BD.frames.map((f, i) => [i, "Eje " + f.line]))}${FS("ic.col", "Columna", R.T.items.map(o => [String(o.c.n), `${o.c.n} · ${o.c.name}`]))}${FS("ic.story", "Piso", [...Array(N)].map((_, i) => [i + 1, "Piso " + (i + 1)]))}</div>`)}`;
+  const right = `${one}
+    ${table("tfcol", [{ h: "Columna", c: "l" }, { h: "Piso", c: "l" }, "PD (kN)", "PL (kN)", "PE (kN)", "MD sup/inf", "ML sup/inf", "ME sup/inf", "VD (kN)", "VE (kN)", { h: "Pu máx", c: "hl" }, { h: "Pu mín (con E)", c: "hl" }, { h: "Mu máx", c: "hl" }, { h: "Vu máx", c: "hl" }], crow, { title: `Fuerzas en columnas · sismo en ${D}`, sub: "PD y PL por área aferente · MD, ML por desbalance de las vigas en el nudo · ME y VE sin reducir (Fs)" })}
+    ${table("tfbeam", [{ h: "Nivel", c: "l" }, { h: "Tramo", c: "l" }, "Ln (m)", "A aferente (m²)", "wD eq.", "wL eq.", "MD izq/+/der", "ML izq/+/der", "VD izq/der", "ME/R izq/der", "VE/R", { h: "Mu− izq.", c: "hl" }, { h: "Mu+ centro", c: "hl" }, { h: "Mu− der.", c: "hl" }, { h: "Mu+ apoyo", c: "hl" }, { h: "Vu", c: "hl" }], brow, { title: `Fuerzas en vigas · eje ${fr ? esc(fr.line) : ""}`, sub: "kN·m y kN · Mu− = máx(1.4D ; 1.2D+1.6L ; 1.2D+L + E) · Mu+ en apoyo = E − 0.9D" })}`;
   return `<div class="cols" style="margin-top:14px"><div class="stack">${left}</div><div class="stack">${right}</div></div>`;
 }
 
@@ -2260,18 +2786,26 @@ function vVig() {
     for (const sp of lv.spans) {
       sp.secs.forEach((s, q) => {
         const okk = s.okM && s.okRho && ok(s.req);
-        frow.push([L(q === 0 ? `<b>${lv.L}</b>` : ""), L(q === 0 ? sp.x.b.span : ""), L(s.s), f1(s.Mu), ok(s.req) ? f0(s.req) : "∞", ok(s.req) ? f4(s.rhoReq) : "—", f0(s.Asd), { v: s.txt + (s.oneLayer ? "" : " <small>(2 capas)</small>"), c: "hl" }, f0(s.As), { v: f4(s.rho), c: "hl" }, f1(s.phiMn), { v: pill(okk, "Cumple", ok(s.req) ? "Revisar" : "Sección corta"), c: "c" }]);
+        frow.push([L(q === 0 ? `<b>${lv.L}</b>` : ""), L(q === 0 ? sp.x.b.span : ""), L(s.s), f1(s.Mu), ok(s.req) ? f0(s.req) : "∞", ok(s.req) ? f4(s.rhoReq) : "—", f0(s.Asd), { v: s.txt + (s.oneLayer ? "" : " <small>(2 capas)</small>"), c: "hl" }, f0(s.As), { v: f4(s.rho), c: "hl" }, f1(s.phiMn), f1(s.Mpr), { v: pill(okk, "Cumple", ok(s.req) ? "Revisar" : "Sección corta"), c: "c" }]);
       });
-      srow.push([L(lv.L), L(sp.x.b.span), f2(sp.Ln), f1(Math.max(sp.ends[0].Vu, sp.ends[1].Vu)), { v: f1(sp.Ve), c: "hl" }, f1(sp.Vc), f1(sp.Vs), ok(sp.sReq) ? f0(sp.sReq) : "—", { v: C.dc === "DMI" ? "—" : f0(sp.so), c: "hl" }, { v: f0(sp.sc), c: "hl" }, C.dc === "DMI" ? "—" : f0(sp.nz), f0(sp.nc), { v: f0(sp.total), c: "hl" }, { v: pill(sp.okV, "Cumple", "Vs excede"), c: "c" }]);
+      srow.push([L(lv.L), L(sp.x.b.span), f2(sp.Ln), f1(Math.max(sp.ends[0].Vu, sp.ends[1].Vu)), f1(sp.Vsw), f1(sp.Vg), { v: f1(sp.Ve), c: "hl" }, f1(sp.Vc), f1(sp.Vs), ok(sp.sReq) ? f0(sp.sReq) : "—", { v: C.dc === "DMI" ? "—" : f0(sp.so), c: "hl" }, { v: f0(sp.sc), c: "hl" }, C.dc === "DMI" ? "—" : f0(sp.nz), f0(sp.nc), { v: f0(sp.total), c: "hl" }, { v: pill(sp.okV, "Cumple", "Vs excede"), c: "c" }]);
     }
   }
   const sp0 = fr && fr.levels[(lvSel || 1) - 1] && fr.levels[(lvSel || 1) - 1].spans[0];
-  const detail = sp0 ? `<div class="formula">Tramo ${esc(sp0.x.b.span)}, nivel ${sp0.L}:
+  let detail = "";
+  if (sp0) {
+    const s0 = sp0.secs[0], s4 = sp0.secs[4];
+    detail = `<div class="formula">Tramo ${esc(sp0.x.b.span)}, nivel ${sp0.L} (paso a paso como el profe):
+q = 0.85·f′c·b·d² = ${f0(0.85 * C.fc * BD.bw * BD.d * BD.d / 1e6)} kN·m   m = fy/(0.85f′c) = ${f2(C.fy / (0.85 * C.fc))}
+Mu− izq = máx(1.4D ; 1.2D+1.6L ; 1.2D + ${f2(C.fL)}L + E/R) = ${f1(sp0.ends[0].Mneg)} kN·m   (D = ${f1(sp0.ends[0].MD)}, L = ${f1(sp0.ends[0].ML)}, E/R = ${f1(sp0.ends[0].ME)})
+K = Mu/(φq) = ${f4(sp0.ends[0].Mneg / (0.9 * 0.85 * C.fc * BD.bw * BD.d * BD.d / 1e6))}   ω = 1 − √(1 − 2K)   ρ = ω/m = ${f4(s0.rhoReq)}   As = ${f0(s0.req)} mm² → ${s0.txt}
+Mn = As·fy·(d − a/2) = ${f1(s0.Mn)} kN·m   Mpr (1.25fy) = ${f1(s0.Mpr)} kN·m   εt = ${f4(s0.et)}
 Ve = ${sp0.VeTxt} → ${f1(sp0.Ve)} kN · ${sp0.VcTxt}
 s por cortante = Av·fyt·d/Vs = ${f0(sp0.Av)}·${f0(C.fy)}·${f0(BD.d)}/(${f1(sp0.Vs)}·10³) = ${ok(sp0.sReq) ? f0(sp0.sReq) + " mm" : "solo mínimo"}
 ${C.dc === "DMI" ? "s ≤ d/2" : "so en 2h = " + f0(sp0.z) + " mm: mín(" + sp0.rules.map(r => r[0] + " = " + (ok(r[1]) ? f0(r[1]) : "∞")).join(", ") + ") = " + f0(sp0.so) + " mm; primer estribo a 50 mm"}
-Cantidad = ${C.dc === "DMI" ? sp0.nc : "2·" + sp0.nz + " (zonas 2h) + " + sp0.nc + " (centro) = " + sp0.total}</div>` : "";
-  const left = `${cfgCard()}${matCard()}
+Cantidad = ${C.dc === "DMI" ? sp0.nc : "2·" + sp0.nz + " (zonas 2h) + " + sp0.nc + " (centro) = " + sp0.total}</div>`;
+  }
+  const left = `${cfgCard()}${matCard()}${gravCard()}
     ${card("Pórtico y nivel", `<div class="fields two">${FS("frame", "Pórtico", BD.frames.map((f, i) => [i, "Eje " + f.line]))}${FS("vLv", "Nivel", [["all", "Todos"], ...[...Array(N)].map((_, i) => [i + 1, "Nivel " + (i + 1)])])}</div>
       <dl class="kv" style="margin-top:8px"><dt>bw × h</dt><dd>${f0(BD.bw)} × ${f0(BD.hb)} mm</dd><dt>d = h − rec − dest − db/2</dt><dd>${f1(BD.d)} mm</dd><dt>As mín (C.10-3)</dt><dd>${f0(BD.Asmin)} mm²</dd><dt>ρ mín</dt><dd>${f4(BD.Asmin / (BD.bw * BD.d))}</dd><dt>ρ (εt = 0.005)</dt><dd>${f4(BD.rhoT)}</dd><dt>ρ máx</dt><dd>${f4(BD.rhoMax)}</dd></dl>`)}
     ${card("Reglas de detallado", `<ul style="margin:0;padding-left:18px;font-size:13px">
@@ -2279,17 +2813,17 @@ Cantidad = ${C.dc === "DMI" ? sp0.nc : "2·" + sp0.nz + " (zonas 2h) + " + sp0.n
       `<li>ρ ≥ ρmín y ≤ 0.025; dos barras continuas ≥ #4 arriba y abajo (${C.dc === "DES" ? "C.21.5.2.1" : "C.21.3.4.3"}).</li>
        <li>M+ en la cara ≥ ${C.dc === "DES" ? "½" : "⅓"} del M− de esa cara; cualquier sección ≥ ${C.dc === "DES" ? "¼" : "⅕"} del máximo en las caras (${C.dc === "DES" ? "C.21.5.2.2" : "C.21.3.4.4"}).</li>
        <li>Estribos cerrados en 2h desde la cara, el primero a ≤ 50 mm, s ≤ d/4, 8db, 24 dest, 300 mm (${C.dc === "DES" ? "C.21.5.3.2" : "C.21.3.4.6"}). Fuera de 2h, s ≤ d/2.</li>
-       <li>Cortante de diseño ${C.dc === "DES" ? "con Mpr (1.25fy) en ambos extremos (C.21.5.4)" : "el menor entre Mn en los extremos y 2E (C.21.3.3)"}.</li>`}</ul>`, "C.21")}`;
-  const right = `${table("tvflex", [{ h: "Nivel", c: "l" }, { h: "Tramo", c: "l" }, { h: "Sección", c: "l" }, "Mu (kN·m)", "As req (mm²)", "ρ req", "As diseño (mm²)", { h: "Barras", c: "hl" }, "As prov (mm²)", { h: "ρ prov", c: "hl" }, "φMn (kN·m)", { h: "Estado", c: "c" }], frow, { title: `Cuantía de vigas · eje ${fr ? esc(fr.line) : ""}`, sub: "As diseño incluye As mín y las relaciones M+/M− de C.21 · sección rectangular bw×d" })}
-    ${table("tvst", [{ h: "Nivel", c: "l" }, { h: "Tramo", c: "l" }, "Ln (m)", "Vu (kN)", { h: "Ve (kN)", c: "hl" }, "Vc (kN)", "Vs (kN)", "s cortante (mm)", { h: "so en 2h (mm)", c: "hl" }, { h: "s centro (mm)", c: "hl" }, "# en 2h (c/u)", "# centro", { h: "Total estribos", c: "hl" }, { h: "Estado", c: "c" }], srow, { title: "Estribos de vigas", sub: `${C.dst} de 2 ramas · Av = ${f0(2 * BARS[C.dst][1])} mm²` })}
-    ${detail}`;
+       <li>Cortante de diseño ${C.dc === "DES" ? "con Mpr (1.25fy) en ambos extremos sobre Ln (C.21.5.4); Vc = 0 si la parte sísmica ≥ ½Ve" : "el menor entre Mn en los extremos y 2E (C.21.3.3)"}.</li>`}</ul>`, "C.21")}`;
+  const right = `${detail}
+    ${table("tvflex", [{ h: "Nivel", c: "l" }, { h: "Tramo", c: "l" }, { h: "Sección", c: "l" }, "Mu (kN·m)", "As req (mm²)", "ρ req", "As diseño (mm²)", { h: "Barras", c: "hl" }, "As prov (mm²)", { h: "ρ prov", c: "hl" }, "φMn (kN·m)", "Mpr (kN·m)", { h: "Estado", c: "c" }], frow, { title: `Cuantía de vigas · eje ${fr ? esc(fr.line) : ""}`, sub: "As diseño incluye As mín y las relaciones M+/M− de C.21 · sección rectangular bw×d" })}
+    ${table("tvst", [{ h: "Nivel", c: "l" }, { h: "Tramo", c: "l" }, "Ln (m)", "Vu (kN)", "V sismo", "V grav.", { h: "Ve (kN)", c: "hl" }, "Vc (kN)", "Vs (kN)", "s cortante (mm)", { h: "so en 2h (mm)", c: "hl" }, { h: "s centro (mm)", c: "hl" }, "# en 2h (c/u)", "# centro", { h: "Total estribos", c: "hl" }, { h: "Estado", c: "c" }], srow, { title: "Estribos de vigas", sub: `${C.dst} de 2 ramas · Av = ${f0(2 * BARS[C.dst][1])} mm² · V sismo = (Mpr⁻+Mpr⁺)/Ln en DES, (Mn⁻+Mn⁺)/Ln en DMO` })}`;
   return `<div class="cols" style="margin-top:14px"><div class="stack">${left}</div><div class="stack">${right}</div></div>`;
 }
 
 /* ---------- pestaña: columnas (cuantía, estribos, esbeltez, nudo) ---------- */
 let CD_CACHE = { key: "", val: null };
 function getColDesign() {
-  const key = JSON.stringify(S) ;
+  const key = JSON.stringify(S);
   if (CD_CACHE.key === key) return CD_CACHE.val;
   const BD = beamDesign(S, R), CD = colDesign(S, R, BD);
   CD_CACHE = { key, val: { BD, CD } };
@@ -2306,34 +2840,84 @@ function vCol() {
   });
   const sr = rows.filter(r => r.st).map(r => { const s = r.st; return [L(first(r) ? `<b>${r.o.c.n} · ${r.o.c.name}</b>` : ""), L(r.n), f2(r.lu), C.dc === "DMI" ? "—" : f0(s.lo), `${s.LgB.legs} × ${s.LgH.legs}`, f0(s.hx), f1(s.Ve), ok(s.sShear) ? f0(s.sShear) : "—", { v: f0(s.so), c: "hl" }, { v: C.dc === "DMI" ? "—" : f0(s.sout), c: "hl" }, C.dc === "DMI" ? "—" : f0(s.nlo), f0(s.nmid), { v: f0(s.total), c: "hl" }, { v: pill(s.okV, "Cumple", "Vs excede"), c: "c" }]; });
   const er = rows.map(r => [L(first(r) ? `<b>${r.o.c.n} · ${r.o.c.name}</b>` : ""), L(r.n), ok(r.psiTop) ? f2(r.psiTop) : "∞", ok(r.psiBot) ? f2(r.psiBot) : "∞", f3(r.k), f2(r.lu), f3(r.r), { v: f1(r.klr), c: "hl" }, { v: r.slender ? '<span class="pill wa">esbelta</span>' : '<span class="pill ok">corta</span>', c: "c" }, f3(r.Q), { v: f3(r.ds) + (r.ds > 1.5 ? ' <span class="pill no">&gt; 1.5</span>' : ""), c: "hl" }]);
-  const wr = CD.scwb.filter(x => !stSel || x.L === stSel).sort((a, b) => b.L - a.L || a.n - b.n).map(x => [L(`${x.n} · ${x.name}`), L(x.L + (x.roof ? " <small>(cubierta)</small>" : "")), f1(x.sMnc), f1(x.sMnb), { v: ok(x.ratio) ? f2(x.ratio) : "—", c: "hl" }, { v: x.roof ? '<span class="pill in">no aplica</span>' : pill(x.ratio >= 1.2), c: "c" }]);
+  const wr = CD.scwb.filter(x => !stSel || x.L === stSel).sort((a, b) => b.L - a.L || a.n - b.n).map(x => [L(`${x.n} · ${x.name}`), L(x.L + (x.roof ? " <small>(cubierta)</small>" : "")), f0(x.beams), f1(x.McB) + (ok(x.PB) ? ` <small>(P=${f0(x.PB)})</small>` : ""), x.McA ? f1(x.McA) + ` <small>(P=${f0(x.PA)})</small>` : "—", f1(x.sMnc), f1(x.sMnb), { v: ok(x.ratio) ? f2(x.ratio) : "—", c: "hl" }, { v: x.roof ? '<span class="pill in">no aplica</span>' : pill(x.ratio >= 1.2), c: "c" }]);
   const pr = CD.pre.map(p => [L(`${p.o.c.n} · ${p.o.c.name}`), L(p.pos), f2(p.al), f0(p.Pu), f3(p.Ag / 1e6), f0(p.side), `${f0(p.t.bx)}×${f0(p.t.by)}`, { v: pill(p.okA, "Cumple", "Pequeña"), c: "c" }, { v: pill(p.dimOk, "Cumple", C.dc === "DES" ? "b ≥ 300 y b/h ≥ 0.4" : "b ≥ 250"), c: "c" }]);
-  // detalle de la columna seleccionada
   const sel = CD.rows.find(r => String(r.o.c.n) === String(S.ic.col) && r.n === Math.max(1, Math.min(N, Math.round(PD(S.ic.story, 1))))) || CD.rows[0];
   let det = "";
   if (sel && sel.st) {
     const s = sel.st, sec = sel.pv.sec;
     det = card(`Detalle: columna ${sel.o.c.n} (${sel.o.c.name}), piso ${sel.n}`, `<div class="fields two">${FS("ic.col", "Columna", R.T.items.map(o => [String(o.c.n), `${o.c.n} · ${o.c.name}`]))}${FS("ic.story", "Piso", [...Array(N)].map((_, i) => [i + 1, "Piso " + (i + 1)]))}</div>
-      <div class="formula">Sección ${f0(sec.b)}×${f0(sec.h)} mm · ${sec.nbar} ${CD.bar} (${sec.nb} por cara b, ${sec.nh} por cara h) · ρ = ${f4(sec.rho)}
+      <div class="formula">Sección ${f0(sec.b)}×${f0(sec.h)} mm · ${sec.nbar} ${CD.bar} (${sec.nb} por cara b, ${sec.nh} por cara h) · ρ = ${f4(sec.rho)} · d′ = ${f1(sec.dp)} mm
 lu = h − h viga = ${f2(sel.lu)} m
+Núcleo: bc = ${f0(s.bcB)} × ${f0(s.bcH)} mm (a la cara exterior del estribo) · Ach = ${f0(s.Ach)} mm² · Ag/Ach − 1 = ${f3(sel.Ag / s.Ach - 1)}
+Ash/s = máx(${f2(s.k1)}·bc·f′c/fyt·(Ag/Ach − 1) ; ${f2(s.k2)}·bc·f′c/fyt) = ${f3(s.ashPerSB)} mm²/mm = ${f0(s.ashPerSB * 1000)} mm²/m
 ${C.dc === "DMI" ? "" : `lo = máx(${C.dc === "DES" ? "h, lu/6, 450 mm" : "lu/6, h máx, 500 mm"}) = ${f0(s.lo)} mm\n`}so = mín(${s.rules.map(x => x[0] + " = " + (ok(x[1]) ? f0(x[1]) : "∞")).join(", ")}) → ${f0(s.so)} mm
-${s.rulesOut ? "s fuera de lo = mín(" + s.rulesOut.map(x => x[0] + " = " + (ok(x[1]) ? f0(x[1]) : "∞")).join(", ") + ") → " + f0(s.sout) + " mm\n" : ""}Ramas: ${s.LgB.legs} paralelas al sismo (cara b) y ${s.LgH.legs} en la otra · hx = ${f0(s.hx)} mm
-Ash prov. = ${f0(s.AshB)} / ${f0(s.AshH)} mm²  ≥  Ash req. (con so) = ${f0(s.AshReqB)} / ${f0(s.AshReqH)} mm²   (${C.dc === "DES" ? "C.21-7, C.21-8: 0.3 y 0.09" : "C.21-2, C.21-3: 0.2 y 0.06"})
-Ve = ${s.VeTxt} → ${f1(s.Ve)} kN · Vc = ${s.Vc0 ? "0 (C.21.6.5.2)" : f1(s.Vc) + " kN"} · Vs = ${f1(s.Vs)} kN
+Con so = ${f0(s.so)} mm: Ash req = ${f0(s.AshReqB)} mm² → ramas ${C.dst} necesarias = ${s.legsReq} (hay ${s.LgB.legs} × ${s.LgH.legs})
+${s.rulesOut ? "s fuera de lo = mín(" + s.rulesOut.map(x => x[0] + " = " + (ok(x[1]) ? f0(x[1]) : "∞")).join(", ") + ") → " + f0(s.sout) + " mm\n" : ""}hx = ${f0(s.hx)} mm
+Ve = ${s.VeTxt} → ${f1(s.Ve)} kN${C.dc === "DES" && ok(s.VeProf) ? `\n    (fórmula simplificada del profe: ΣMpr,vigas/h = ${f1(s.VeProf)} kN; con lu en vez de h da ${f1(s.VeProf * R.h[sel.n - 1] / sel.lu)} kN)` : ""}
+Vc = ${s.Vc0 ? "0 (C.21.6.5.2)" : f1(s.Vc) + " kN"} · Vs = Ve/φ − Vc = ${f1(s.Vs)} kN · Av/s req = ${ok(s.sShear) ? f3(s.Av / s.sShear) + " mm²/mm" : "—"}
 Estribos: ${C.dc === "DMI" ? s.total : `primero a so/2 = ${f0(s.so / 2)} mm; ${s.nlo} en cada lo + ${s.nmid} en el centro = ${s.total}`} ${C.dst} por piso</div>
       ${C.dc === "DMO" ? `<p class="note">Alternativa de C.21.3.5.9: #3 de fyt = 420 MPa cada 100 mm, con ramas a no más de b/2 ni 200 mm (f′c ≤ 35 MPa).</p>` : ""}`, C.dc === "DES" ? "C.21.6.4" : C.dc === "DMO" ? "C.21.3.5" : "C.7.10");
   }
   const left = `${cfgCard()}${matCard()}
     ${card("Opciones", `<div class="fields two">${FS("cSt", "Piso", [["all", "Todos"], ...[...Array(N)].map((_, i) => [i + 1, "Piso " + (i + 1)])])}${FI("psiB", "Ψ en la base (piso 1)", "", { hint: "1.0 empotramiento práctico; 0 ideal" })}</div>
-      <p class="note">La cuantía requerida se busca con 3 barras por cara y área de barra continua; luego se elige el número entero de barras ${CD.bar} que cumple todas las combinaciones. Si la columna es esbelta (k·lu/r > 22), Mu se multiplica por δs = 1/(1 − Q).</p>`)}
+      <p class="note">La cuantía requerida se busca con 3 barras por cara y área de barra continua; luego se elige el número entero de barras ${CD.bar} que cumple todas las combinaciones. Si la columna es esbelta (k·lu/r > 22), ME se multiplica por δs = 1/(1 − Q).</p>`)}
     ${det}`;
-  const right = `${table("tcrho", [{ h: "Columna", c: "l" }, { h: "Piso", c: "l" }, "b×h (mm)", "Pu máx (kN)", "Pu mín (kN)", "Mu (kN·m)", "δs", { h: "ρ req", c: "hl" }, "As req (mm²)", { h: "Barras", c: "hl" }, { h: "ρ prov", c: "hl" }, "Utilización", { h: "Estado", c: "c" }], rr, { title: `Cuantía de columnas · sismo en ${D}`, sub: "0.01 ≤ ρ ≤ 0.04 (C.10.9.1, C.21) · revisión con las 5 combinaciones en el diagrama P–M" })}
+  const right = `${table("tcrho", [{ h: "Columna", c: "l" }, { h: "Piso", c: "l" }, "b×h (mm)", "Pu máx (kN)", "Pu mín (kN)", "Mu (kN·m)", "δs", { h: "ρ req", c: "hl" }, "As req (mm²)", { h: "Barras", c: "hl" }, { h: "ρ prov", c: "hl" }, "Utilización", { h: "Estado", c: "c" }], rr, { title: `Cuantía de columnas · sismo en ${D}`, sub: "0.01 ≤ ρ ≤ 0.04 (C.10.9.1, C.21) · revisión con las 6 combinaciones en el diagrama P–M" })}
     ${table("tcst", [{ h: "Columna", c: "l" }, { h: "Piso", c: "l" }, "lu (m)", "lo (mm)", "Ramas b × h", "hx (mm)", "Ve (kN)", "s cortante (mm)", { h: "so (mm)", c: "hl" }, { h: "s centro (mm)", c: "hl" }, "# en lo (c/u)", "# centro", { h: "Total", c: "hl" }, { h: "Estado", c: "c" }], sr, { title: "Estribos de columnas", sub: `${C.dst} · ${C.dc === "DES" ? "C.21.6.4 y C.21.6.5" : C.dc === "DMO" ? "C.21.3.5 y C.21.3.3" : "C.7.10.5 y C.11"} · total por piso (sin contar el nudo)` })}
+    ${C.dc === "DMI" ? "" : table("tcwb", [{ h: "Nudo", c: "l" }, { h: "Nivel", c: "l" }, "Vigas", "Mnc abajo", "Mnc arriba", "ΣMnc (kN·m)", "ΣMnb (kN·m)", { h: "ΣMnc/ΣMnb", c: "hl" }, { h: "≥ 1.2", c: "c" }], wr, { title: "Columna fuerte – viga débil", sub: `ΣMnc ≥ 1.2·ΣMnb (C.21-4, ${C.dc === "DES" ? "C.21.6.2" : "C.21.3.6"}) · Mnc con la Pu que da el menor Mn (la mínima con sismo) · en nudos de borde solo llega una viga` })}
     ${table("tcsl", [{ h: "Columna", c: "l" }, { h: "Piso", c: "l" }, "Ψ sup.", "Ψ inf.", "k", "lu (m)", "r = 0.3h (m)", { h: "k·lu/r", c: "hl" }, { h: "¿Esbelta?", c: "c" }, "Q", { h: "δs", c: "hl" }], er, { title: "Esbeltez (pórtico no arriostrado)", sub: "Ψ = ΣKc/ΣKv · k = (20 − Ψm)/20·√(1+Ψm) si Ψm < 2, 0.9√(1+Ψm) si no · ignorar si k·lu/r ≤ 22 (C.10-6) · δs = 1/(1 − Q) (C.10-20)" })}
-    ${C.dc === "DMI" ? "" : table("tcwb", [{ h: "Nudo", c: "l" }, { h: "Nivel", c: "l" }, "ΣMnc (kN·m)", "ΣMnb (kN·m)", { h: "ΣMnc/ΣMnb", c: "hl" }, { h: "≥ 1.2", c: "c" }], wr, { title: "Columna fuerte – viga débil", sub: `ΣMnc ≥ 1.2·ΣMnb (C.21-4, ${C.dc === "DES" ? "C.21.6.2" : "C.21.3.6"}) · Mnc con la Pu mínima · Mnb con el refuerzo de la pestaña Vigas` })}
     ${table("tcpre", [{ h: "Columna", c: "l" }, { h: "Posición", c: "l" }, "α", "Pu piso 1 (kN)", "Ag req (m²)", "lado req (mm)", "Adoptada (mm)", { h: "Área", c: "c" }, { h: "Dimensiones", c: "c" }], pr, { title: "Predimensionamiento de columnas", sub: `Ag = Pu/(α·f′c) con Pu = 1.2D + 1.6L · α: 0.25 esquinera, 0.30 borde, 0.35 interior${C.dc === "DES" ? " · DES: b ≥ 300 mm y b/h ≥ 0.4 (C.21.6.1)" : C.dc === "DMO" ? " · DMO: b ≥ 250 mm (C.21.3.5.1)" : ""}` })}`;
   return `<div class="cols" style="margin-top:14px"><div class="stack">${left}</div><div class="stack">${right}</div></div>`;
 }
+
+/* ---------- diagrama P–M: puntos del profe, desglose por capas, coeficientes C1–C4 ---------- */
+function profPoints(sec, cv) {
+  const k = cv.key, ey = k.ey, dt = k.dt, ecu = 0.003;
+  const cz = z => ecu * dt / (ecu + z * ey);
+  const at = c => layerBreak(sec, c);
+  const pts = [
+    ["A · compresión uniforme", null, k.P0, 0, k.phiC, k.phiPnmax, 0, "—"],
+    ["B · z = 0 (εs = 0)", at(cz(0))],
+    ["B′ · z = 0.5", at(cz(0.5))],
+    ["C · balanceado z = 1", at(cz(1))],
+    ["D · εt = 0.005", at(ecu * dt / (ecu + 0.005))],
+    ["E · flexión pura", at(k.flex.c)],
+    ["F · tracción pura", null, k.Pt, 0, 0.9, k.phiPt, 0, "—"]
+  ];
+  return pts.map(p => p[1] ? { n: p[0], c: p[1].c, et: p[1].et, z: -p[1].et / ey * -1, Pn: p[1].Pn, Mn: p[1].Mn, phi: p[1].phi, pPn: Math.min(p[1].phi * p[1].Pn, k.phiPnmax), pMn: p[1].phi * p[1].Mn } : { n: p[0], c: NaN, et: NaN, z: NaN, Pn: p[2], Mn: 0, phi: p[4], pPn: p[5], pMn: 0 });
+}
+function pmExtras(sec, cv) {
+  const k = cv.key, pp = profPoints(sec, cv);
+  const t1 = table("tpp", [{ h: "Punto", c: "l" }, "c (mm)", "εt", "z = εt/εy", "Pn (kN)", "Mn (kN·m)", "φ", { h: "φPn (kN)", c: "hl" }, { h: "φMn (kN·m)", c: "hl" }],
+    pp.map(p => [L(p.n), ok(p.c) ? f1(p.c) : "—", ok(p.et) ? f4(p.et) : "—", ok(p.et) ? f2(p.et / k.ey) : "—", f0(p.Pn), f1(p.Mn), f3(p.phi), { v: f0(p.pPn), c: "hl" }, { v: f1(p.pMn), c: "hl" }]),
+    { title: "Puntos del diagrama (como el profe)", sub: "z = deformación de la capa extrema en tracción / εy · φ = 0.65 + 0.25(εt − εy)/(0.005 − εy) (estribos)" });
+  // desglose por capas
+  const mode = S.ic.lyMode || "C";
+  let c, lab;
+  if (mode === "c") { c = PD(S.ic.lyC, k.cb); lab = `c = ${f1(c)} mm`; }
+  else if (mode === "P") { const Pt = PD(S.ic.lyP, 0); c = cForP(sec, Pt); lab = `Pn = ${f0(Pt)} kN → c = ${ok(c) ? f1(c) : "—"} mm`; }
+  else { const m = { B: 0, Bp: 0.5, C: 1 }[mode]; c = mode === "D" ? 0.003 * k.dt / 0.008 : mode === "E" ? k.flex.c : 0.003 * k.dt / (0.003 + m * k.ey); lab = { B: "punto B (z = 0)", Bp: "punto B′ (z = 0.5)", C: "punto C balanceado", D: "punto D (εt = 0.005)", E: "punto E (P = 0)" }[mode] + ` · c = ${f1(c)} mm`; }
+  let t2 = "";
+  if (ok(c)) {
+    const lb = layerBreak(sec, c);
+    const rows = lb.L.map(x => [L(x.i), x.n, f0(x.As), f1(x.d), f5(x.es), f1(x.fs) + (Math.abs(x.fs) >= sec.fy - 1e-6 ? " <small>(fluye)</small>" : ""), x.inBlock ? "sí" : "no", { v: f1(x.F), c: "hl" }, f3(x.arm), { v: f1(x.M), c: "hl" }]);
+    rows.unshift([L("Concreto"), "—", "—", `a = ${f1(lb.a)}`, "0.003", `0.85f′c`, "—", { v: f1(lb.Cc), c: "hl" }, f3((sec.h / 2 - lb.a / 2) / 1000), { v: f1(lb.Mc), c: "hl" }]);
+    rows.push({ cls: "sum", cells: [L("Σ"), "", "", "", "", "", "", f1(lb.Pn), "", f1(lb.Mn)] });
+    t2 = `<div class="row" style="gap:10px;align-items:flex-end;margin-top:6px">${FS("ic.lyMode", "Desglose para", [["B", "Punto B (z = 0)"], ["Bp", "Punto B′ (z = 0.5)"], ["C", "Punto C (balanceado)"], ["D", "Punto D (εt = 0.005)"], ["E", "Punto E (P = 0)"], ["c", "c dado"], ["P", "Pn dado (busca c)"]])}${mode === "c" ? FI("ic.lyC", "c", "mm") : ""}${mode === "P" ? FI("ic.lyP", "Pn", "kN", { hint: "p. ej. Pu de la combinación" }) : ""}</div>` +
+      table("tly", [{ h: "Capa", c: "l" }, "n", "As (mm²)", "d (mm)", "εs", "fs (MPa)", "¿en a?", { h: "F (kN)", c: "hl" }, "brazo h/2 − d (m)", { h: "M (kN·m)", c: "hl" }], rows,
+        { title: `Desglose por capas · ${lab}`, sub: `εs = 0.003(c − d)/c (+ compresión) · fs = Es·εs ≤ fy · en el bloque se resta 0.85f′c · εt = ${f4(lb.et)} · φ = ${f3(lb.phi)} · φPn = ${f0(lb.phi * lb.Pn)} kN · φMn = ${f1(lb.phi * lb.Mn)} kN·m` });
+  }
+  // coeficientes C1–C4 del profe
+  const dc = k.dt, fc = sec.fc, b1 = beta1(fc);
+  const cRow = (n, c) => { const r = c / dc; return [L(n), f1(c), f5(0.85 * fc * b1 * r / 1000 * (sec.b / sec.h)), f3(1 / r), f3(b1 * r), "0.600", f3(Math.min(1, sec.fy / 600))]; };
+  const cz = z => 0.003 * dc / (0.003 + z * k.ey);
+  const t3 = table("tc14", [{ h: "Punto", c: "l" }, "c (mm)", "C1 (kN/mm²)", "C2 = dc/c", "C3 = a/dc", "C4 (kN/mm²)", "|1 − C2·di/dc| ≤"],
+    [cRow("2 (z = 0)", cz(0)), cRow("3 (z = 0.5)", cz(0.5)), cRow("4 (z = 1)", cz(1)), cRow("5 (εt = 0.005)", 0.003 * dc / 0.008), cRow("6 (P = 0)", k.flex.c)],
+    { title: "Coeficientes C1–C4 para φPn y φMn", sub: `φPn = φ[C1·h·dc + C4·ΣAsi(1 − C2·di/dc)] · φMn = φ[0.5·C1·h·dc(h − C3·dc) + C4·ΣAsi(1 − C2·di/dc)(0.5h − di)] · dc = ${f1(dc)} mm · (1 − C2·di/dc) limitado a ±fy/600 = ±${f3(sec.fy / 600)}; en el bloque restar 0.85f′c` });
+  return t1 + t2 + t3;
+}
+const f5 = x => fx(x, 5);
 
 /* ---------- flexión biaxial (Bresler) para el diagrama P–M ---------- */
 function bresler(sec, o, n) {
@@ -2341,13 +2925,15 @@ function bresler(sec, o, n) {
   const S2 = Object.assign({}, S, { dir: O });
   let R2; try { R2 = calc(S2); } catch (e) { return null; }
   const o2 = R2.T.items.find(q => q.c.key === o.c.key); if (!o2) return null;
-  const F1 = colForces(S, R, o, n, C), F2 = colForces(S2, R2, o2, n, C);
+  const GR1 = colGravity(S, R, beamDesign(S, R)), GR2 = colGravity(S2, R2, beamDesign(S2, R2));
+  const F1 = colForces(S, R, o, n, C, GR1), F2 = colForces(S2, R2, o2, n, C, GR2);
   const secY = pmSection({ b: sec.h, h: sec.b, fc: sec.fc, fy: sec.fy, cover: sec.cover, dst: sec.dst, bar: sec.bar, nb: sec.nh, nh: sec.nb, spiral: sec.spiral });
   const cvX = pmCurve(sec), cvY = pmCurve(secY), P0 = cvX.key.P0, phiP0 = cvX.key.phiC * P0;
   const cases = [];
-  for (const [lab, fx, fy2] of [["100% " + S.dir + " + 30% " + O, 1, 0.3], ["30% " + S.dir + " + 100% " + O, 0.3, 1]]) {
-    const PE = fx * F1.PE + fy2 * F2.PE;
-    const Mux = fx * F1.ME / C.R + C.Mg, Muy = fy2 * F2.ME / C.R;
+  const Mx1 = Math.max(F1.MDt, F1.MDb) * 1.2 + Math.max(F1.MLt, F1.MLb) * C.fL, My1 = Math.max(F2.MDt, F2.MDb) * 1.2 + Math.max(F2.MLt, F2.MLb) * C.fL;
+  for (const [lab, fx1, fy1] of [["100% " + S.dir + " + 30% " + O, 1, 0.3], ["30% " + S.dir + " + 100% " + O, 0.3, 1]]) {
+    const PE = fx1 * F1.PE + fy1 * F2.PE;
+    const Mux = Mx1 + fx1 * F1.ME / C.R + C.Mg, Muy = My1 + fy1 * F2.ME / C.R;
     for (const [pl, Pu] of [["máx", 1.2 * F1.PD + C.fL * F1.PL + PE / C.R], ["mín", 0.9 * F1.PD - PE / C.R]]) {
       let res;
       if (Pu >= 0.1 * sec.fc * sec.Ag / 1000) {
@@ -2355,7 +2941,7 @@ function bresler(sec, o, n) {
         const Pni = 1 / (1 / PnX + 1 / PnY - 1 / phiP0);
         res = { m: "Bresler", PnX, PnY, Pni, ratio: Pu / Pni };
       } else {
-        const MnX = mnAtP(cvX.des.map(p => ({ M: p.M, P: p.P })), Pu), MnY = mnAtP(cvY.des.map(p => ({ M: p.M, P: p.P })), Pu);
+        const MnX = mnAtP(cvX.des, Pu), MnY = mnAtP(cvY.des, Pu);
         res = { m: "lineal", MnX, MnY, ratio: Mux / MnX + Muy / MnY };
       }
       cases.push({ lab, pl, Pu, Mux, Muy, ...res });
@@ -2397,8 +2983,9 @@ function base() {
     dir: "X", ref: "prof", acc: "0.05", vb: "Vi", IpMode: "given", Ip: "76275038", ayMode: "avg", dOver: {}, show: "frac", brkSt: "1",
     kSrc: "muto", kSt: "", nF: "1", dLim: "1.0",
     momCol: "all", frame: "0",
-    dc: "DES", R0: "", pa: "1", pp: "1", pr: "1", fL: "1", Mg: "0", cov: "40", dst: "#3", bBar: "#5", trib: "45", fSt: "all", vLv: "all", cSt: "all", psiB: "1",
-    ic: { col: "1", link: true, b: "400", h: "400", cover: "40", dst: "#3", bar: "#6", nb: "3", nh: "3", spiral: false, R0: "7", pa: "1", pp: "1", pr: "1", fL: "1", Mg: "0", story: "1", pts: "", legs: "2" }
+    dc: "DES", R0: "", pa: "1", pp: "1", pr: "1", fL: "1", Mg: "0", cov: "40", dst: "#3", bBar: "#5", trib: "60", fSt: "all", vLv: "all", cSt: "all", psiB: "1",
+    bmMeth: "fem", gCol: true, facU: "m", parU: "m", parH: "1.1", lang: "es",
+    ic: { col: "1", link: true, b: "400", h: "400", cover: "40", dst: "#3", bar: "#6", nb: "3", nh: "3", spiral: false, R0: "7", pa: "1", pp: "1", pr: "1", fL: "1", Mg: "0", story: "1", pts: "", legs: "2", lyMode: "C", lyC: "", lyP: "" }
   };
 }
 const EXAMPLES = {
@@ -2427,7 +3014,22 @@ const EXAMPLES = {
     sMode: "spec", muni: false, Aa: "0.10", Av: "0.15", soil: "D", grp: "I", Tmode: "ray", kMode: "auto",
     kSrc: "given", kSt: "14000 12000 10000 8000", nF: "3", IpMode: "calc", Ip: "", ref: "prof", dc: "DMO",
     ic: Object.assign(base().ic, { R0: "5" })
-  }) }
+  }) },
+  p4: { name: "Ejemplo 4", make: () => Object.assign(base(), {
+    ex: "p4", N: "2", hs: "3.6 3.2", Lc: "3200", xn: "1 2 3", xs: "6 6", yn: "A B C", ys: "6 6",
+    types: [{ id: "C35", bx: "350", by: "350" }], grid: {}, fExt: "0.60", fInt: "0.80",
+    beam: { bw: "350", h: "500", hs: "50", beff: "rig" },
+    kv: { "X|0|0": "203477", "X|0|1": "203477", "X|1|0": "237111", "X|1|1": "237111", "X|2|0": "203477", "X|2|1": "203477",
+          "Y|0|0": "203477", "Y|0|1": "203477", "Y|1|0": "237111", "Y|1|1": "237111", "Y|2|0": "203477", "Y|2|1": "203477" },
+    slab: { mode: "2D", t: "0.05", bw: "0.12", h: "0.35", s: "0.80", q: "" },
+    loads: [{ n: "Mortero de nivelación + baldosa", t: "1.0", r: "0" }, { n: "Particiones móviles", t: "1.0", r: "0" }, { n: "Cielo raso + ductos + instalaciones", t: "0.3", r: "0" },
+            { n: "Mortero de pendiente (3.5 cm × 21 kN/m³)", t: "0", r: "0.74" }, { n: "Impermeabilización", t: "0", r: "0.12" }, { n: "Cielo raso y luminarias", t: "0", r: "0.14" }],
+    wBeams: true, beamDisc: false, wCols: true, facade: "1.3", facU: "m2", parapet: "1.8", parU: "m2", parH: "1.1",
+    pent: { W: "0", ex: "0", ey: "0" }, L: "2.0", Lr: "0.5",
+    sMode: "spec", muni: false, Aa: "0.25", Av: "0.25", soil: "D", grp: "I", Tmode: "Ta", kMode: "auto",
+    dc: "DES", R0: "7", ref: "prof", ayMode: "avg", IpMode: "calc", Ip: "", bmMeth: "fem", trib: "60", bBar: "#7", cov: "44", dst: "#3",
+    ic: Object.assign(base().ic, { col: "4", bar: "#7", story: "1", nb: "3", nh: "3" })
+  }) },
 };
 let S;
 function load() {
@@ -2439,8 +3041,10 @@ let saveT; function save() { clearTimeout(saveT); saveT = setTimeout(() => { try
 
 /* ---------- widgets ---------- */
 function FI(k, lab, unit = "", o = {}) {
-  const id = idOf(k), v = getP(S, k);
-  return `<label class="f ${o.cls || ""}" for="${id}"><span class="lab">${lab}</span><span class="box"><input id="${id}" data-k="${k}" ${o.text ? "" : 'inputmode="decimal"'} autocomplete="off" spellcheck="false" value="${esc(v)}" placeholder="${esc(o.ph || "")}">${unit ? `<span class="u">${unit}</span>` : ""}</span>${o.hint ? `<small>${o.hint}</small>` : ""}</label>`;
+  const id = idOf(k), v = getP(S, k), raw = v == null ? "" : String(v).trim();
+  const val = o.text ? NaN : P(raw), bad = !o.text && raw !== "" && !ok(val), expr = !o.text && raw !== "" && ok(val) && isExpr(raw);
+  const extra = bad ? `<small class="err">Valor no válido: use números u operaciones (+ − * / ^)</small>` : expr ? `<small class="eq">= ${fsig(val, 5)}</small>` : "";
+  return `<label class="f ${o.cls || ""}${bad ? " bad" : ""}" for="${id}"><span class="lab">${lab}</span><span class="box"><input id="${id}" data-k="${k}" ${o.text ? "" : 'inputmode="decimal"'} autocomplete="off" spellcheck="false" value="${esc(v)}" placeholder="${esc(o.ph || "")}">${unit ? `<span class="u">${unit}</span>` : ""}</span>${extra}${o.hint ? `<small>${o.hint}</small>` : ""}</label>`;
 }
 function FS(k, lab, opts, o = {}) {
   const id = idOf(k), v = String(getP(S, k));
@@ -2448,7 +3052,8 @@ function FS(k, lab, opts, o = {}) {
 }
 function CK(k, lab) { const id = idOf(k); return `<label class="chk" for="${id}"><input type="checkbox" id="${id}" data-k="${k}"${getP(S, k) ? " checked" : ""}><span>${lab}</span></label>`; }
 function SG(k, opts, pre = "") { const v = String(getP(S, k)); return `<div class="seg" role="group">${opts.map(([a, t]) => `<button type="button" id="${idOf(pre + k + "_" + a)}" data-set="${k}" data-v="${esc(a)}" aria-pressed="${String(a) === v}">${t}</button>`).join("")}</div>`; }
-function TI(k, ph = "", w = 0, plain = false) { const v = getP(S, k); const has = !plain && v != null && String(v).trim() !== ""; return `<input id="${idOf(k)}" data-k="${k}" inputmode="decimal" autocomplete="off" value="${esc(v ?? "")}" placeholder="${esc(ph)}" class="${has ? "ov" : ""}"${w ? ` style="width:${w}px"` : ""}>`; }
+function TI(k, ph = "", w = 0, plain = false) { const v = getP(S, k); const raw = v == null ? "" : String(v).trim(); const has = !plain && raw !== ""; const bad = raw !== "" && !ok(P(raw)); return `<input id="${idOf(k)}" data-k="${k}" inputmode="decimal" autocomplete="off" value="${esc(v ?? "")}" placeholder="${esc(ph)}" class="${has ? "ov" : ""}${bad ? " bad" : ""}"${w ? ` style="width:${w}px"` : ""}${isExpr(raw) && ok(P(raw)) ? ` title="= ${fsig(P(raw), 5)}"` : ""}>`; }
+const tx = (es, en) => S && S.lang === "en" ? en : es;
 function card(title, body, ref = "") { return `<section class="card"><h3>${title}${ref ? `<span class="ref">${ref}</span>` : ""}</h3>${body}</section>`; }
 function table(id, head, rows, o = {}) {
   const th = head.map(h => typeof h === "string" ? `<th>${h}</th>` : `<th class="${h.c || ""}"${h.t ? ` title="${esc(h.t)}"` : ""}>${h.h}</th>`).join("");
@@ -2460,6 +3065,7 @@ const pill = (ok2, a = "Cumple", b = "No cumple") => `<span class="pill ${ok2 ? 
 const dl = (D) => D === "X" ? "y" : "x";
 
 /* ---------- gráficas ---------- */
+function safeSVG(s) { return /NaN|Infinity/.test(s) ? `<p class="note">${tx("Faltan datos para dibujar esta gráfica: revise los valores vacíos.", "Missing data to draw this chart: check the empty values.")}</p>` : s; }
 function nice(min, max, n = 6) {
   if (!(max > min)) { max = min + 1; }
   const span = max - min, step0 = span / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
@@ -2487,7 +3093,7 @@ function spectrumSVG() {
   const tx = ax.X(E.T), ty = ax.Y(E.Sa);
   let mk = `<line x1="${tx}" x2="${tx}" y1="${ty}" y2="${Hh - pad.b}" stroke="var(--pencil)" stroke-dasharray="4 3"/><circle cx="${tx}" cy="${ty}" r="5" fill="var(--pencil)"/><text x="${tx + 8}" y="${ty - 8}">T = ${f3(E.T)} s · ${S.sMode === "spec" ? "Sa" : S.sMode === "cs" ? "Cs" : "Sa"} = ${f3(E.Sa)}</text>`;
   const tcx = ax.X(H.TC); mk += `<line x1="${tcx}" x2="${tcx}" y1="${pad.t}" y2="${Hh - pad.b}" stroke="var(--muted)" stroke-dasharray="2 3"/><text x="${tcx + 4}" y="${pad.t + 10}" class="mut">TC = ${f3(H.TC)}</text>`;
-  return `<svg class="chart" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Espectro elástico de diseño">${ax.g}<path d="${path}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>${mk}</svg>`;
+  return safeSVG(`<svg class="chart" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Espectro elástico de diseño">${ax.g}<path d="${path}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>${mk}</svg>`);
 }
 function planSVG() {
   const G = R.G, T = R.T, D = S.dir, W = 640;
@@ -2517,7 +3123,7 @@ function planSVG() {
   const e = R.T.eacc;
   if (D === "X") { for (const s of [1, -1]) g += `<line x1="${pad}" x2="${W - pad}" y1="${Y(cm.y + s * e)}" y2="${Y(cm.y + s * e)}" stroke="var(--pencil)" stroke-dasharray="3 4" stroke-width="1"/>`; g += `<path d="M${pad - 40},${Hh - 14}h58" stroke="var(--pencil)" stroke-width="2.5" marker-end="url(#ar)"/><text x="${pad + 24}" y="${Hh - 10}" style="fill:var(--pencil)">Sismo X</text>`; }
   else { for (const s of [1, -1]) g += `<line y1="${pad}" y2="${Hh - pad}" x1="${X(cm.x + s * e)}" x2="${X(cm.x + s * e)}" stroke="var(--pencil)" stroke-dasharray="3 4" stroke-width="1"/>`; g += `<path d="M${W - 20},${Hh - 8}v-58" stroke="var(--pencil)" stroke-width="2.5" marker-end="url(#ar)"/><text x="${W - 26}" y="${Hh - 72}" text-anchor="end" style="fill:var(--pencil)">Sismo Y</text>`; }
-  return `<svg class="chart" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Planta estructural"><defs><marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--pencil)"/></marker></defs>${g}</svg>`;
+  return safeSVG(`<svg class="chart" viewBox="0 0 ${W} ${Hh}" role="img" aria-label="Planta estructural"><defs><marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--pencil)"/></marker></defs>${g}</svg>`);
 }
 function driftSVG() {
   const rows = R.Dr.rows, N = R.N, W = 420, H = 46 + N * 34, pad = { l: 52, r: 18, t: 20, b: 30 };
@@ -2531,7 +3137,7 @@ function driftSVG() {
     g += `<text x="${pad.l - 6}" y="${y0 + hh / 2 + 4}" text-anchor="end">P${i + 1}</text>`;
   });
   g += `<line x1="${ax.X(lim)}" x2="${ax.X(lim)}" y1="${pad.t}" y2="${H - pad.b}" stroke="var(--pencil)" stroke-width="2" stroke-dasharray="5 3"/><text x="${ax.X(lim) + 4}" y="${pad.t + 10}" style="fill:var(--pencil)">límite ${lim}%</text>`;
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Derivas por piso" style="max-width:520px">${g}</svg>`;
+  return safeSVG(`<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Derivas por piso" style="max-width:520px">${g}</svg>`);
 }
 function sectionSVG(sec) {
   const W = 220, s = 170 / Math.max(sec.b, sec.h), w = sec.b * s, h = sec.h * s, x0 = (W - w) / 2, y0 = 16;
@@ -2545,7 +3151,7 @@ function sectionSVG(sec) {
     xs.forEach(xb => g += `<circle cx="${x0 + xb * s}" cy="${yy}" r="${r}" fill="var(--pencil)"/>`);
   });
   g += `<text x="${W / 2}" y="${y0 + h + 16}" text-anchor="middle">b = ${f0(sec.b)} mm</text><text x="${x0 - 6}" y="${y0 + h / 2}" text-anchor="end">h</text><path d="M${x0 + w + 10},${y0}v${h}" stroke="var(--accent)" stroke-width="1.5"/><text x="${x0 + w + 14}" y="${y0 + h / 2}" style="fill:var(--accent)">${f0(sec.h)}</text>`;
-  return `<svg class="chart" viewBox="0 0 ${W} ${y0 + h + 24}" role="img" aria-label="Sección de la columna" style="max-width:260px">${g}</svg>`;
+  return safeSVG(`<svg class="chart" viewBox="0 0 ${W} ${y0 + h + 24}" role="img" aria-label="Sección de la columna" style="max-width:260px">${g}</svg>`);
 }
 function pmSVG(cv, dpts) {
   const W = 660, H = 420, pad = { l: 62, r: 20, t: 26, b: 36 }, k = cv.key;
@@ -2564,7 +3170,7 @@ function pmSVG(cv, dpts) {
     g += `<path d="M${ax.X(Math.abs(p.Mu)) - 5},${ax.Y(p.Pu)}h10M${ax.X(Math.abs(p.Mu))},${ax.Y(p.Pu) - 5}v10" stroke="${col}" stroke-width="2.2"/>`;
     g += `<text x="${ax.X(Math.abs(p.Mu)) + 6}" y="${ax.Y(p.Pu) + (i % 2 ? 14 : -6)}" style="fill:${col};font-size:10.5px;font-weight:600">${i + 1}</text>`;
   });
-  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Diagrama de interacción P–M">${g}</svg>`;
+  return safeSVG(`<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Diagrama de interacción P–M">${g}</svg>`);
 }
 
 /* ---------- pestañas ---------- */
@@ -2602,7 +3208,10 @@ function vEdif() {
     ${CK("wBeams", `Peso de vigas por geometría: γ·bw·h·ΣL = ${f0(W.beamW)} kN/piso <small>(ΣL = ${f1(R.G.Lbeams)} m, sección en «Planta»)</small>`)}
     ${CK("beamDisc", "Descontar la altura de la losa en las vigas")}
     ${CK("wCols", `Peso de columnas: γ·ΣA·(h/2 arriba + h/2 abajo) <small>(ΣA = ${f3(W.colArea)} m²)</small>`)}
-    <div class="fields two">${FI("facade", "Fachada", "kN/m")}${FI("facRoof", "Fracción de fachada en cubierta", "")}${FI("parapet", "Parapeto (solo cubierta)", "kN/m")}${FI("perO", "Perímetro", "m", { ph: f2(R.G.per) + " (auto)" })}</div></div>`)}
+    <div class="row">Fachada: ${SG("facU", [["m", "kN/m por piso"], ["m2", "kN/m² de muro"]])}</div>
+    <div class="fields two">${FI("facade", "Fachada", S.facU === "m2" ? "kN/m²" : "kN/m", { hint: S.facU === "m2" ? "× altura aferente (½ piso arriba + ½ abajo) × perímetro" : "" })}${S.facU === "m2" ? "" : FI("facRoof", "Fracción de fachada en cubierta", "")}</div>
+    <div class="row">Parapeto: ${SG("parU", [["m", "kN/m"], ["m2", "kN/m² × altura"]])}</div>
+    <div class="fields two">${FI("parapet", "Parapeto (solo cubierta)", S.parU === "m2" ? "kN/m²" : "kN/m")}${S.parU === "m2" ? FI("parH", "Altura del parapeto", "m") : ""}${FI("perO", "Perímetro", "m", { ph: f2(R.G.per) + " (auto)" })}</div></div>`)}
   ${card("Penthouse o masa excéntrica", `<div class="fields">${FI("pent.W", "Peso Wp", "kN")}${FI("pent.ex", "Desfase en x desde el CM", "m")}${FI("pent.ey", "Desfase en y desde el CM", "m")}</div>
     <p class="note">Se suma al peso de la cubierta. Para sismo en X se usa el desfase en y (esy); para sismo en Y, el desfase en x.</p>`)}
   ${card("Carga viva", `<div class="fields">${FI("L", "Pisos", "kN/m²")}${FI("Lr", "Cubierta", "kN/m²")}${FI("liveFrac", "% de L en el peso sísmico", "%", { hint: "NSR-10: 0 % salvo depósitos (25 %)" })}</div>`)}`;
@@ -2617,7 +3226,7 @@ function vEdif() {
       <div><b>Peso sísmico W</b><span>${f1(W.Wt)} kN</span></div></div>
     ${table("tw", [{ h: "Nivel", c: "l" }, "A (m²)", "Losa", "Sobreimp.", "Vigas", "Columnas", "Fachada", "Parapeto", "Penthouse", "Extra", "W calc.", { h: "W usado (kN)", c: "hl" }], rows, { title: "Peso sísmico por nivel", sub: "kN · escriba en «W usado» para imponer un valor del enunciado" })}
     <div class="formula">W(piso) = (q losa + Σ sobreimpuestas)·A + vigas + columnas + fachada
-W(cubierta) = (q losa + Σ cubierta)·A + vigas + ½ columnas + ${f2(PD(S.facRoof, 0.5))}·fachada + parapeto + Wp
+W(cubierta) = (q losa + Σ cubierta)·A + vigas + ½ columnas + ${S.facU === "m2" ? "fachada (½ piso)" : f2(PD(S.facRoof, 0.5)) + "·fachada"} + parapeto + Wp
 Área por nivel: escriba otra en la columna de áreas del panel «Planta» o aquí: ${[...Array(N)].map((_, i) => `<label style="display:inline-flex;gap:4px;align-items:center;margin-right:10px">N${i + 1} ${TI("Aov." + (i + 1), f1(R.G.A), 70)}</label>`).join("")}</div>`;
   return `<div class="cols" style="margin-top:14px"><div class="stack">${left}</div><div class="stack">${right}</div></div>`;
 }
@@ -2639,7 +3248,8 @@ function vFhe() {
     <div class="fields two" style="margin-top:10px">${S.sMode === "cs" ? FI("Cs", "Cs (V = Cs·W)", "", { cls: "given" }) : S.sMode === "sa" ? FI("SaMan", "Sa", "g", { cls: "given" }) : ""}</div>
     <p class="note">Use «Cs dado» cuando el enunciado entregue el coeficiente sísmico (ya incluye suelo y sistema).</p>`, "A.4.3")}
   ${card("Período fundamental", `${FS("sys", "Sistema estructural (Tabla A.4.2-1)", SYS.map((s, i) => [i, `${s.n} · Ct ${s.Ct}, α ${s.a}`]))}
-    <div style="margin-top:10px">${SG("Tmode", [["Ta", "Ta"], ["CuTa", "Cu·Ta"], ["ray", "Rayleigh"], ["man", "Manual"]])}</div>
+    <div style="margin-top:10px">${SG("Tmode", [["Ta", "Ta"], ["N", "0.1N"], ["CuTa", "Cu·Ta"], ["ray", "Rayleigh"], ["man", "Manual"]])}</div>
+    ${S.Tmode === "N" && !E.T01ok ? `<p class="note red">Ta = 0.1N (A.4.2-5) solo aplica a pórticos de 12 pisos o menos con alturas de piso ≤ 3 m. Aquí no se cumple: use Ta = Ct·hn^α.</p>` : ""}
     ${S.Tmode === "man" ? `<div class="fields two" style="margin-top:8px">${FI("Tman", "T", "s", { cls: "given" })}</div>` : ""}
     <dl class="kv" style="margin-top:8px"><dt>hn</dt><dd>${f2(E.hn)} m</dd><dt>Ta = Ct·hn^α</dt><dd>${f3(E.Ta)} s</dd><dt>Cu = 1.75 − 1.2·Av·Fv ≥ 1.2</dt><dd>${f3(E.Cu)}</dd><dt>Cu·Ta</dt><dd>${f3(E.CuTa)} s</dd><dt>T usado</dt><dd><b>${f3(E.T)} s</b></dd></dl>
     <div style="margin-top:10px"><span class="lab muted" style="font-size:12px">Exponente k (A.4.3-3)</span><br>${SG("kMode", [["auto", "Según T"], ["one", "k = 1"], ["man", "Manual"]])}</div>
@@ -2816,7 +3426,7 @@ function vDer() {
       `<div class="formula">Ks = 12·Ec·Σ(β·Ie)/h³
 Ec = ${f0(R.Ec)} MPa · Σ(β·Ie) = ${fe(R.S[D].sumBIe)} mm⁴</div>`}
      <div class="fields two" style="margin-top:10px">${FI("dLim", "Deriva máxima", "% h", { hint: "Tabla A.6.4-1: 1.0 % concreto" })}</div>`, "A.6.4")}
-    ${card("Período de Rayleigh", `<dl class="kv"><dt>Σ Wi·δi²</dt><dd>${f3(E.num)}</dd><dt>g·Σ Fi·δi</dt><dd>${f3(E.den)}</dd><dt>T Rayleigh</dt><dd><b>${f3(E.TR)} s</b></dd><dt>Cu·Ta</dt><dd>${f3(E.CuTa)} s</dd><dt>T usado en la FHE</dt><dd>${f3(E.T)} s</dd></dl>
+    ${card("Período de Rayleigh", `<dl class="kv"><dt>Σ Wi·δi²</dt><dd>${f3(E.num)}</dd><dt>g·Σ Fi·δi</dt><dd>${f3(E.den)}</dd><dt>T Rayleigh</dt><dd><b>${f3(E.TR)} s</b></dd><dt>Cu·Ta</dt><dd>${f3(E.CuTa)} s</dd><dt>T usado en la FHE</dt><dd>${f3(E.T)} s</dd><dt>K equivalente (pisos en serie)</dt><dd>${f0(E.Keq)} kN/m</dd><dt>T = 2π√(W/(K·g)) (1 GDL)</dt><dd>${f3(E.Tsdof)} s</dd></dl>
       <p class="note ${E.TR > E.CuTa ? "red" : ""}">${E.TR > E.CuTa ? "T Rayleigh supera Cu·Ta: la FHE debe usar Cu·Ta (A.4.2.1). Elija «Rayleigh» en la pestaña 2 para iterar." : "T Rayleigh ≤ Cu·Ta: puede usarse en la FHE (pestaña 2 → Rayleigh)."}</p>`, "A.4.2-1")}`;
   const right = `${table("tder", [{ h: "Piso", c: "l" }, "h (m)", "Ks (kN/m)", "Fi (kN)", "Vi (kN)", { h: "δi (m)", c: "hl" }, "Δi (m)", { h: "Δi/h", c: "hl" }, "Δ máx. con torsión", { h: "Deriva", c: "c" }, "δmáx/δprom", "Q"], rows, { title: `Desplazamientos y derivas · sismo en ${D}`, sub: "Δ con fuerzas sin reducir (Fs) · Δ máx. con torsión = Δ·(Vcol/V)/(βKc/Σ) en la columna más cargada" })}
     ${card("Matriz de rigidez y vector de fuerzas", `<div class="tblwrap">${mat}</div><p class="note">[K]·{δ} = {F}. Columnas: N${N} … N1, luego δ (m) y F (kN). Edificio de cortante con un grado de libertad por piso.</p>`)}
@@ -2885,7 +3495,7 @@ function vPm() {
   let shear = "";
   if (dp.rows.length) {
     const r = dp.rows[si - 1], d = sec.h - sec.dp, fc = PD(S.fc, 28), fyt = PD(S.fy, 420);
-    const Nu = Math.min(...r.combos.slice(1).map(c => c.Pu)) * 1000;
+    const Nu = Math.min(...r.combos.slice(2).map(c => c.Pu)) * 1000;
     const Vc = (Nu >= 0 ? 0.17 * (1 + Nu / (14 * sec.Ag)) : Math.max(0, 0.17 * (1 + 0.29 * Nu / sec.Ag))) * Math.sqrt(fc) * sec.b * d / 1000;
     const Vu = r.Vu, phi = 0.75, Vs = Math.max(0, Vu / phi - Vc);
     const Av = PD(ic.legs, 2) * BARS[BARS[S.dst] ? S.dst : "#3"][1];
@@ -2904,6 +3514,7 @@ function vPm() {
       <div class="row" style="margin-top:8px"><button class="btn pri" data-act="suggest" type="button">Sugerir refuerzo mínimo</button></div>${sug}`, "C.10.2, C.9.3.2")}
     ${table("tpts", [{ h: "Punto", c: "l" }, { h: "Origen", c: "l" }, "Pu (kN)", "Mu (kN·m)", "e = Mu/Pu (mm)", "Pu,Mu / capacidad", { h: "Estado", c: "c" }], pr, { title: "Revisión de puntos de diseño", sub: "relación sobre el rayo desde el origen (misma excentricidad)" })}
     ${table("tkey", [{ h: "Punto", c: "l" }, "c (mm)", "a (mm)", "εt", "Pn (kN)", "Mn (kN·m)", "φ", { h: "φPn (kN)", c: "hl" }, { h: "φMn (kN·m)", c: "hl" }], kt, { title: "Puntos notables", sub: `εy = ${f4(k.ey)} · εcu = 0.003 · dt = ${f1(k.dt)} mm` })}
+    ${pmExtras(sec, cv)}
     ${table("tcpts", ["c (mm)", "a (mm)", "εt", "Pn (kN)", "Mn (kN·m)", "φ", "φPn (kN)", "φMn (kN·m)"], cTab, { title: "Puntos para c = 1.0h … 0.1h", sub: "compatibilidad de deformaciones, bloque de Whitney 0.85f′c·a" })}
     ${shear}
     ${(() => { if (!dp.sel) return ""; const B = bresler(sec, dp.sel, si); if (!B) return "";
@@ -2934,6 +3545,31 @@ function vGuia() {
     <li class="note red">Predimensionamiento de vigas: usar los valores normativos de la Tabla C.9.5(a) (L/16, L/18.5, L/21, L/8). La viga crítica es la de mayor luz.</li>
     <li class="note red">Columnas sobredimensionadas: si las cargas están mal, la columna queda mal. Revise el peso por zona crítica de la losa.</li>
     <li class="note red">Siempre calcular las derivas (pestaña 6).</li></ul>`)}
+  ${card(tx("Revisión de los ejercicios del profe (temas de columnas)", "Review of the professor's worked examples (column topics)"), tx(`<ol>
+    <li><b>Edificio de 4 pisos (período):</b> usó T = 1.29 s con un sistema de 1 GDL, pero no lo limitó a Cu·Ta = 0.64 s (A.4.2.1). Con T = 0.64 s, Sa = 2.5·Aa·Fa·I = 0.45 y Vs ≈ 10 290 kN, no 6 805 kN; la deriva del piso 1 pasa de 0.96 % a ~1.45 % (> 1 %). Además la matriz [K] muestra 36 888 kN/m (un pórtico) mientras los desplazamientos salen de los 6 pórticos.</li>
+    <li><b>Ta = 0.1N</b> (edificio de 2 pisos): la ecuación A.4.2-5 exige alturas de piso ≤ 3 m; allí son 3.6 y 3.2 m. No cambia Sa (meseta), pero el procedimiento no aplica.</li>
+    <li><b>Torsión accidental:</b> en el edificio de 2 pisos repartió Vx solo con βKc/Σ; A.3.6.7 exige sumar la torsión accidental (0.05B).</li>
+    <li><b>η sin interpolar:</b> columna 5, piso 1 (k̄ = 1.52): η = 0.587 interpolando entre 1.0 y 3.0, no 0.60.</li>
+    <li><b>Cortante de gravedad en C4:</b> con M = 79 y 50 kN·m en un piso de 3.2 m, VD = 40 kN, no 65 kN (parece dividido por 2 m). Igual con VL.</li>
+    <li><b>Carga axial de C4:</b> solo sumó los cortantes de la viga del eje B; faltan las vigas del eje 1, el peso propio y la fachada (área aferente).</li>
+    <li><b>Viga piso 1:</b> Mu− = 1.2(100) + 1.0(32) + 478/7 = 220 kN·m, no 204 (usó ML+ = 16). Con 220 kN·m, 2#6 + 2#7 (φMn = 204 kN·m) no alcanza.</li>
+    <li><b>Columna DES 350×350:</b> 6db con barras #7 es 133 mm, no 95 (usó #5). No gobierna porque b/4 = 87.5 mm.</li>
+    <li><b>Cortante por capacidad de la columna:</b> dividió por lc = 3.6 m; con la luz libre lu = 3.1 m da 143 kN, no 123 kN.</li>
+    <li><b>Columna fuerte – viga débil en C4:</b> C4 es de borde y a ese nudo llega una sola viga: ΣMnb = 226 kN·m, no 226 + 136. Con 362/226 = 1.60 sí cumple. Además Mnc debe calcularse con la carga axial que da el menor Mn (0.9D − E = 102 kN), no con 239 kN.</li>
+    <li><b>Columna 600×600 (diagrama):</b> en la tabla C1–C4 las filas de los puntos 5 y 6 no son coherentes entre sí (para εt = 0.005: C2 = 2.67 y C3 = 0.32); la expresión (1 − C2·di/dc) debe limitarse a ±0.70 también en tracción. Las sustituciones del punto balanceado tienen números cambiados (378.8/315.8), pero los resultados sí usan c = 311.5 mm.</li>
+    <li><b>Coeficientes redondeados:</b> la carga triangular de la viga B da 0.055wL² en el extremo exterior; el profe usa 0.06wL² (≈ 9 % más).</li></ol>`, `<ol>
+    <li><b>4-story building (period):</b> T = 1.29 s from a 1-DOF model was not capped at Cu·Ta = 0.64 s (A.4.2.1). With T = 0.64 s, Sa = 2.5·Aa·Fa·I = 0.45 and Vs ≈ 10,290 kN, not 6,805 kN; the first-story drift goes from 0.96 % to ~1.45 % (> 1 %). The [K] matrix shows 36,888 kN/m (one frame) while displacements use all 6 frames.</li>
+    <li><b>Ta = 0.1N</b> (2-story building): Eq. A.4.2-5 requires story heights ≤ 3 m; here they are 3.6 and 3.2 m. Sa does not change (plateau), but the formula does not apply.</li>
+    <li><b>Accidental torsion:</b> in the 2-story building Vx was split only with βKc/Σ; A.3.6.7 requires the accidental torsion (0.05B).</li>
+    <li><b>η not interpolated:</b> column 5, story 1 (k̄ = 1.52): η = 0.587 interpolating between 1.0 and 3.0, not 0.60.</li>
+    <li><b>Gravity shear in C4:</b> with M = 79 and 50 kN·m over a 3.2 m story, VD = 40 kN, not 65 kN (looks divided by 2 m). Same for VL.</li>
+    <li><b>Axial load in C4:</b> only beam B shears were added; axis-1 beams, self-weight and façade (tributary area) are missing.</li>
+    <li><b>Floor-1 beam:</b> Mu− = 1.2(100) + 1.0(32) + 478/7 = 220 kN·m, not 204 (ML+ = 16 was used). With 220 kN·m, 2#6 + 2#7 (φMn = 204 kN·m) is not enough.</li>
+    <li><b>DES column 350×350:</b> 6db with #7 bars is 133 mm, not 95 (#5 was used). It does not govern because b/4 = 87.5 mm.</li>
+    <li><b>Column capacity shear:</b> divided by lc = 3.6 m; with the clear height lu = 3.1 m it is 143 kN, not 123 kN.</li>
+    <li><b>Strong column – weak beam at C4:</b> C4 is an edge column with a single beam at that joint: ΣMnb = 226 kN·m, not 226 + 136. 362/226 = 1.60 passes. Also Mnc must use the axial load giving the lowest Mn (0.9D − E = 102 kN), not 239 kN.</li>
+    <li><b>600×600 column (diagram):</b> in the C1–C4 table, rows 5 and 6 are inconsistent (for εt = 0.005: C2 = 2.67, C3 = 0.32); (1 − C2·di/dc) must also be capped at −0.70 in tension. The balanced-point substitutions show swapped numbers (378.8/315.8), but the results use c = 311.5 mm.</li>
+    <li><b>Rounded coefficients:</b> the triangular load on beam B gives 0.055wL² at the exterior end; 0.06wL² was used (≈ 9 % higher).</li></ol>`))}
   ${card("Errores típicos", `<ul>
     <li>Usar el ancho efectivo de resistencia en vez del de rigidez para Kv.</li>
     <li>Contar m como niveles en vez de pisos en la tabla η0.</li>
@@ -2956,7 +3592,23 @@ const VIEWS = { edif: vEdif, fhe: vFhe, planta: vPlanta, cort: vCort, mom: vMom,
 function ctrlHTML() {
   return `<div class="grp"><label for="i-exsel">Ejemplo</label><select id="i-exsel" class="plain">${Object.entries(EXAMPLES).map(([k, v]) => `<option value="${k}"${S.ex === k ? " selected" : ""}>${esc(v.name)}</option>`).join("")}</select><button class="btn" data-act="loadEx" type="button">Cargar ejemplo</button></div>
   <div class="grp"><label>Sismo</label>${SG("dir", [["X", "En X"], ["Y", "En Y"]], "h-")}</div>
-  <div class="grp"><label>Resumen</label><span class="mono">${R ? `W = ${f0(R.W.Wt)} kN · Vs = ${f0(R.E.Vs)} kN · T = ${f3(R.E.T)} s` : "—"}</span></div>`;
+  <div class="grp"><label>Idioma</label>${SG("lang", [["es", "ES"], ["en", "EN"]], "h-")}</div>
+  <div class="grp"><button class="btn" data-act="mgr" type="button" aria-expanded="${MGR}">Mis ejercicios ${MGR ? "▴" : "▾"}</button></div>
+  <div class="grp"><label>Resumen</label><span class="mono">${R ? `W = ${f0(R.W.Wt)} kN · Vs = ${f0(R.E.Vs)} kN · T = ${f3(R.E.T)} s` : "—"}</span></div>${MGR ? mgrHTML() : ""}`;
+}
+/* ---------- ejercicios guardados (en este navegador) ---------- */
+const LS_EXS = "fhe_columnas_ejercicios_v1";
+let MGR = false, EXN = "", IMP = "";
+function exList() { try { const o = JSON.parse(localStorage.getItem(LS_EXS) || "{}"); return o && typeof o === "object" ? o : {}; } catch (e) { return {}; } }
+function exStore(o) { try { localStorage.setItem(LS_EXS, JSON.stringify(o)); return true; } catch (e) { return false; } }
+function mgrHTML() {
+  const L0 = exList(), names = Object.keys(L0).sort((a, b) => (L0[b].t || 0) - (L0[a].t || 0));
+  return `<div class="mgr card">
+    <div class="row" style="align-items:flex-end"><label class="f" for="i-exn" style="flex:1;min-width:180px"><span class="lab">Nombre del ejercicio</span><span class="box"><input id="i-exn" autocomplete="off" value="${esc(EXN)}" placeholder="p. ej. Parcial 4 · punto 1"></span></label>
+      <button class="btn pri" data-act="saveEx" type="button">Guardar</button><button class="btn" data-act="blankEx" type="button">Nuevo en blanco</button><button class="btn" data-act="exportEx" type="button">Copiar datos</button></div>
+    ${names.length ? `<div class="tblwrap" style="margin-top:8px"><table class="t"><thead><tr><th class="l">Guardados</th><th>Fecha</th><th></th></tr></thead><tbody>${names.map(n => `<tr><td class="l">${esc(n)}</td><td>${L0[n].t ? new Date(L0[n].t).toLocaleString() : ""}</td><td class="c"><button class="btn sm" data-act="openEx" data-n="${esc(n)}" type="button">Abrir</button> <button class="btn sm" data-act="delEx" data-n="${esc(n)}" type="button">Borrar</button></td></tr>`).join("")}</tbody></table></div>` : `<p class="note">Aún no hay ejercicios guardados. Se guardan en este navegador.</p>`}
+    <label class="f" for="i-imp" style="margin-top:8px"><span class="lab">Pegar datos copiados (para pasarlos a otro computador o celular)</span><span class="box"><textarea id="i-imp" rows="2" style="width:100%;border:none;background:transparent;color:var(--ink);font-family:var(--font-m);padding:6px 8px;resize:vertical">${esc(IMP)}</textarea></span></label>
+    <div class="row" style="margin-top:6px"><button class="btn" data-act="importEx" type="button">Cargar datos pegados</button></div></div>`;
 }
 let RENDERING = false;
 function render() {
@@ -2969,7 +3621,7 @@ function renderInner() {
   let ss = null, se = null; try { ss = ae.selectionStart; se = ae.selectionEnd; } catch (e) { }
   const scr = {}; document.querySelectorAll(".tblwrap[id],.figwrap").forEach((el, i) => { scr[el.id || ("f" + i)] = el.scrollLeft; });
   $("#tabs").innerHTML = TABS.map(([k, t, n]) => `<button type="button" role="tab" id="tab-${k}" data-tab="${k}" aria-selected="${S.tab === k}"><i>${n}</i>${t}</button>`).join("");
-  $("#exname").textContent = (EXAMPLES[S.ex] || { name: "Datos propios" }).name;
+  $("#exname").textContent = (EXAMPLES[S.ex] || { name: EXN || "Datos propios" }).name;
   try {
     $("#ctrl").innerHTML = ctrlHTML();
     $("#view").innerHTML = R ? VIEWS[S.tab]() : `<div class="card note red">Revise los datos: falta algún valor necesario para el cálculo.</div>`;
@@ -2977,14 +3629,30 @@ function renderInner() {
     console.error(e);
     $("#view").innerHTML = `<div class="card"><p class="note red">No se pudo mostrar esta pestaña con los datos actuales (${esc(e.message)}). Revise los valores vacíos o con letras.</p></div>`;
   }
+  document.documentElement.lang = S.lang === "en" ? "en" : "es";
+  if (S.lang === "en") translateDOM(document.body);
   document.querySelectorAll(".tblwrap[id],.figwrap").forEach((el, i) => { const k = el.id || ("f" + i); if (scr[k]) el.scrollLeft = scr[k]; });
   if (fid) { const el = document.getElementById(fid); if (el && el !== document.activeElement) { el.focus({ preventScroll: true }); try { if (ss != null) el.setSelectionRange(ss, se); } catch (e) { } } }
 }
 function update() { if (RENDERING) { later(); return; } try { R = calc(S); } catch (e) { console.error(e); R = null; } render(); save(); }
 let tm; const later = () => { clearTimeout(tm); tm = setTimeout(update, 380); };
-function toast(t) { const el = $("#toast"); el.textContent = t; el.classList.add("on"); clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove("on"), 1600); }
+function toast(t) { const el = $("#toast"); el.textContent = S.lang === "en" ? trS(t) : t; el.classList.add("on"); clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove("on"), 1600); }
 
+document.addEventListener("keydown", e => {
+  const el = e.target;
+  if (e.key !== "Enter" || !el || el.tagName !== "INPUT" || el.type === "checkbox") return;
+  if (el.id === "i-exn") { e.preventDefault(); document.querySelector('[data-act="saveEx"]').click(); return; }
+  if (!el.dataset.k) return;
+  e.preventDefault();
+  const list = [...document.querySelectorAll("#view input[data-k]:not([type=checkbox]), #view select[data-k]")].map(x => x.id);
+  const nextId = list[list.indexOf(el.id) + 1];
+  clearTimeout(tm); update();
+  const nx = nextId && document.getElementById(nextId);
+  if (nx) { nx.focus(); try { nx.select(); } catch (er) { } }
+});
 document.addEventListener("input", e => {
+  if (e.target.id === "i-exn") { EXN = e.target.value; return; }
+  if (e.target.id === "i-imp") { IMP = e.target.value; return; }
   const el = e.target, k = el.dataset && el.dataset.k; if (!k) return;
   setP(S, k, el.type === "checkbox" ? el.checked : el.value);
   if (el.tagName === "SELECT" || el.type === "checkbox") { if (k === "dep") { const m = DB.filter(r => r.d === el.value).sort((a, b) => a.m.localeCompare(b.m, "es"))[0]; if (m) S.code = m.c; } update(); }
@@ -3007,7 +3675,24 @@ document.addEventListener("click", e => {
   else if (a === "delLoad") { S.loads.splice(+b.dataset.i, 1); update(); }
   else if (a === "addType") { const n = S.types.length + 1; S.types.push({ id: "T" + n, bx: "500", by: "500" }); update(); }
   else if (a === "delType") { S.types.splice(+b.dataset.i, 1); update(); }
-  else if (a === "loadEx") { const k = $("#i-exsel").value; const tab = S.tab; S = EXAMPLES[k].make(); S.ex = k; S.tab = tab; SUG = null; update(); toast("Ejemplo cargado"); }
+  else if (a === "mgr") { MGR = !MGR; render(); }
+  else if (a === "saveEx") {
+    const n = (EXN || "").trim(); if (!n) { toast("Escriba un nombre para el ejercicio"); return; }
+    const L0 = exList(); L0[n] = { t: Date.now(), s: JSON.parse(JSON.stringify(S)) };
+    toast(exStore(L0) ? "Ejercicio guardado" : "No se pudo guardar en este navegador"); render();
+  }
+  else if (a === "openEx") { const L0 = exList(), it = L0[b.dataset.n]; if (it && it.s) { const tab = S.tab, lang = S.lang; S = deepMerge(base(), it.s); S.ex = "own"; S.tab = tab; S.lang = lang; EXN = b.dataset.n; SUG = null; update(); toast("Ejercicio abierto"); } }
+  else if (a === "delEx") { const L0 = exList(); delete L0[b.dataset.n]; exStore(L0); render(); toast("Ejercicio borrado"); }
+  else if (a === "blankEx") { const tab = S.tab, lang = S.lang; S = blankState(); S.tab = tab; S.lang = lang; EXN = ""; SUG = null; update(); toast("Ejercicio nuevo"); }
+  else if (a === "exportEx") {
+    const txt = JSON.stringify(S);
+    try { navigator.clipboard.writeText(txt).then(() => toast("Datos copiados: péguelos en «Pegar datos» en otro equipo"), () => { IMP = txt; render(); toast("Copie el texto del cuadro"); }); } catch (er) { IMP = txt; render(); toast("Copie el texto del cuadro"); }
+  }
+  else if (a === "importEx") {
+    try { const o = JSON.parse(IMP); if (!o || !o.N) throw 0; const tab = S.tab, lang = S.lang; S = deepMerge(base(), o); S.ex = "own"; S.tab = tab; S.lang = lang; SUG = null; update(); toast("Datos cargados"); }
+    catch (er) { toast("El texto pegado no son datos de esta aplicación"); }
+  }
+  else if (a === "loadEx") { const k = $("#i-exsel").value; const tab = S.tab, lang = S.lang; S = EXAMPLES[k].make(); S.ex = k; S.tab = tab; S.lang = lang; SUG = null; update(); toast("Ejemplo cargado"); }
   else if (a === "suggest") {
     const sec = icSection(), dp = designPoints(S, R), si = Math.max(1, Math.min(R.N, Math.round(PD(S.ic.story, 1))));
     const pts = [...(dp.rows.length ? dp.rows[si - 1].combos.map(c => ({ Pu: c.Pu, Mu: c.Mu })) : []), ...manualPts()];
@@ -3017,6 +3702,15 @@ document.addEventListener("click", e => {
 });
 function selectTable(t) { const r = document.createRange(); r.selectNode(t); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); }
 
+function blankState() {
+  return Object.assign(base(), {
+    ex: "own", N: "3", hs: "3", Lc: "3000", xn: "1 2 3", xs: "5 5", yn: "A B C", ys: "5 5",
+    types: [{ id: "T1", bx: "400", by: "400" }], grid: {}, kv: {}, Wov: {}, Wex: {}, Aov: {}, dOver: {}, kbOver: {}, fOver: {},
+    loads: [{ n: "Acabados de piso", t: "1.0", r: "0" }, { n: "Particiones", t: "1.0", r: "0" }],
+    facade: "0", parapet: "0", pent: { W: "0", ex: "0", ey: "0" },
+    sMode: "spec", Tmode: "Ta", kMode: "auto", IpMode: "calc", Ip: "", dc: "DMO"
+  });
+}
 S = load();
 update();
 
